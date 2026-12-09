@@ -1,30 +1,42 @@
 # Murmur
 
-> 跨应用的 macOS 原生实时原声语音输入工具。  
-> 让正在形成中的思考，带着限定、犹豫和自我修正，以近乎零摩擦的呼吸感直达光标与剪贴板。
+Murmur 是面向 **macOS 26+（原生 Liquid Glass）** 的极简菜单栏实时听写工具。全界面以图标与流体动效替代冗余文案，严格绑定 **`Fn`** 键手势：按住说话、松手即入光标；轻点进入免提，再点结束；`Esc` 随时取消。
 
----
+专注打透 Google Gemini Live（`gemini-3.5-transcribe-live`），支持 `VERBATIM` 原声直出与 `SMART` 智能整理，并在设置窗内提供密钥实时握手连通性校验。
 
-## 产品核心主张
+## 构建与运行
 
-大多数 AI 听写工具致力于替你“润色成工整的书面语”；**Murmur 选择相反的道路**：
+需要 macOS 26+ 与 Swift 6.2+（Xcode 26/27 工具链）。运行以下命令将生成含定制液态玻璃图标的 `dist/Murmur.app`，签名并启动验证：
 
-- **100% 表达还原（Verbatim-First）**：口癖（嗯、呃、就是）、停顿、重复、中英混说与中途改口本身就承载着极高密度的真实上下文。Murmur 默认一字不删、不擅自替你做决定，仅在你需要写正式文稿时主动切换至 Gemini 原生 `SMART` 模式。
-- **边说边实时蹦字，极简呼吸胶囊**：原生 macOS 无焦点毛玻璃胶囊，95% 的时间里只有微光声波与纯净文字（实色定稿 + 浅灰实时预测）——**0 按钮、0 教学 Tips、0 徽章、0 计时器**。
-- **极致快速与丝滑体感**：纯原生 Swift + SwiftUI（macOS 14+），默认对齐 Typeless 的 `Fn` 智能混合手势（长按松手上屏 / 轻点免提），按下第 0 毫秒开启 Pre-roll 本地环形缓冲，彻底消除开口吞字。
-- **可控双云端实时引擎**：原生接入 Google `gemini-3.5-transcribe-live` 与 OpenAI `gpt-live-transcribe`（直连官方 API，充分利用个人订阅附带的月度 API 额度），仅由用户手动切换，绝不做静默黑盒切换。
+```sh
+./script/build_and_run.sh --verify
+```
 
----
+重新生成应用图标（`script/AppIcon.icns`）：
 
-## 设计文档索引
+```sh
+swift script/generate_icon.swift script
+```
 
-| 文档 | 内容说明 |
-| :--- | :--- |
-| [docs/product-spec.md](docs/product-spec.md) | 完整产品定位、JTBD 核心洞察、交互与手势规格、呼吸胶囊极简视觉原则、焦点/剪贴板闭环、防丢稿「刚才那段」设计、关键字纠偏与三大高频场景分镜 |
-| [docs/technical-architecture.md](docs/technical-architecture.md) | 纯原生 macOS（Swift / SwiftUI）系统架构、0ms Pre-roll 音频管线、双引擎实时 WebSocket 协议规范（16kHz vs 24kHz）、无焦点 `NSPanel` 渲染、剪贴板保护注入、防守清单与分阶段实施路线 |
+## 项目结构
 
----
+| 路径 | 职责 |
+| --- | --- |
+| `Sources/Murmur/App/` | 应用入口、动态菜单栏状态图标、类型安全听写状态机与全局协调 |
+| `Sources/Murmur/Views/` | 液态玻璃悬浮胶囊、60fps 多频段流体声波、图标化菜单栏 Popover 与三栏设置窗 |
+| `Sources/Murmur/Services/` | 麦克风设备管理与采音、Gemini Live 协议与连通性校验、现代应用焦点粘贴、剪贴板保护、Fn 键监听、微音效、开机自启与钥匙串 |
+| `Sources/Murmur/Models/` | 类型安全状态枚举与本机 24h 草稿归档 |
+| `Tests/MurmurTests/` | 热键防误触、剪贴板/焦点交付、流式协议与实时密钥校验测试 |
+| `script/` | 应用图标生成、构建打包与 `Info.plist` |
 
-## 当前状态
+## 测试
 
-- **阶段**：产品体验规范与技术架构设计已定稿，准备进入 Phase 1 原生 macOS 工程搭建与核心链路实现。
+```sh
+swift test -c release
+```
+
+可选 GUI 与预览渲染验证：
+
+- `MURMUR_TEST_GUI=1 swift test -c release --filter "CapsuleInteractionTests|SettingsWindowTests"`
+- `MURMUR_RENDER_PREVIEW=1 swift test --filter VisualPreviewTests`
+- `MURMUR_GEMINI_FIXTURE=/path/to/16k_mono_pcm16.raw swift test -c release --filter GeminiIntegrationTests`
