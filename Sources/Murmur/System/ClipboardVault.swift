@@ -29,7 +29,6 @@ final class ClipboardVault {
       snapshot.append(copy)
     }
 
-    // Re-check in case a promised pasteboard type materialized slowly while snapshotting.
     guard board.changeCount == initial else { return nil }
 
     let newGeneration = board.clearContents()

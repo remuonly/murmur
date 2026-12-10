@@ -1,51 +1,43 @@
 import Foundation
 
-typealias JSONObject = [String: Any]
-
-enum GeminiEvent: Sendable, Equatable {
-  case ready
-  case interim(String)
-  case finalAppend(String)
-  case finalReplace(String)
-  case turnComplete
-  case error(String)
-}
-
 @MainActor
-final class GeminiClient {
-  nonisolated static let model = "gemini-3.5-transcribe-live"
-  nonisolated static let sampleRate: Double = 16_000
-  nonisolated static let endpoint =
+final class GeminiTranscriber: LiveTranscriber {
+  nonisolated static let defaultEndpoint =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
+  let provider: TranscriberProvider = .gemini
+  let sampleRate: Double = TranscriberProvider.gemini.sampleRate
+  let model: String
+  let endpoint: URL
+
+  private let transport: WebSocketTransport
   private var socket: URLSessionWebSocketTask?
-  private let transport: @Sendable (URLRequest) -> URLSessionWebSocketTask
-  let mode: TranscriptionMode
+  private var queue: [Data] = []
+  private var queuedBytes = 0
+  private var sending = false
+  private var audioCycle = 0
+  private var accumulated = ""
 
   private(set) var ready = false
   private(set) var ending = false
   private(set) var endSent = false
   private(set) var closed = false
-  private var queue: [Data] = []
-  private var queuedBytes = 0
-  private var sending = false
-  private var audioCycle = 0
 
   var onEndSent: () -> Void = {}
-  var onEvent: (GeminiEvent) -> Void = { _ in }
+  var onEvent: (TranscriberEvent) -> Void = { _ in }
 
   init(
-    mode: TranscriptionMode,
-    transport: @escaping @Sendable (URLRequest) -> URLSessionWebSocketTask = {
-      URLSession.shared.webSocketTask(with: $0)
-    }
+    model: String = TranscriberProvider.gemini.defaultModel,
+    endpoint: URL = URL(string: GeminiTranscriber.defaultEndpoint)!,
+    transport: @escaping WebSocketTransport = { URLSession.shared.webSocketTask(with: $0) }
   ) {
-    self.mode = mode
+    self.model = model
+    self.endpoint = endpoint
     self.transport = transport
   }
 
   private func makeSocket(key: String) -> URLSessionWebSocketTask {
-    var request = URLRequest(url: URL(string: Self.endpoint)!)
+    var request = URLRequest(url: endpoint)
     request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
     return transport(request)
   }
@@ -61,12 +53,14 @@ final class GeminiClient {
     let task = makeSocket(key: key)
     socket = task
     task.resume()
+
     do {
+      let modelResource = model.hasPrefix("models/") ? model : "models/" + model
       try await sendJSON([
         "setup": [
-          "model": "models/" + Self.model,
+          "model": modelResource,
           "generationConfig": ["responseModalities": ["TEXT"]],
-          "inputAudioTranscription": ["mode": mode.rawValue],
+          "inputAudioTranscription": ["mode": "VERBATIM"],
         ]
       ])
 
@@ -82,7 +76,7 @@ final class GeminiClient {
           continue
         }
         if let error = obj["error"] as? JSONObject {
-          throw MurmurError(error["message"] as? String ?? "服务端返回错误")
+          throw MurmurError(error["message"] as? String ?? "Google 返回错误")
         }
         if obj["setupComplete"] != nil {
           ready = true
@@ -90,20 +84,16 @@ final class GeminiClient {
           pump()
         }
         if let body = obj["serverContent"] as? JSONObject {
+          // Only collect confirmed verbatim inputTranscription; ignore interim chunks completely.
           if let final = body["inputTranscription"] as? JSONObject,
-            let text = final["text"] as? String
+            let text = final["text"] as? String,
+            !text.isEmpty
           {
-            if mode.isSmart {
-              onEvent(.finalReplace(text))
-            } else {
-              onEvent(.finalAppend(text))
-            }
-          }
-          if let interim = body["interimInputTranscription"] as? JSONObject {
-            onEvent(.interim(interim["text"] as? String ?? ""))
+            accumulated += text
+            onEvent(.transcript(accumulated))
           }
           if body["turnComplete"] as? Bool == true && endSent {
-            onEvent(.turnComplete)
+            onEvent(.completed)
           }
         }
       }
@@ -117,8 +107,8 @@ final class GeminiClient {
 
   func appendAudio(_ data: Data) {
     guard !ending, !closed, !data.isEmpty else { return }
-    // Allow up to ~8 seconds of pre-roll buffer (16kHz * 2 bytes * 8s = 256 KB)
-    let maxBytes = Int(Self.sampleRate) * 2 * 8
+    // Up to 8s of 16kHz Int16 mono pre-roll buffer (256 KB).
+    let maxBytes = Int(sampleRate) * 2 * 8
     if data.count > maxBytes - queuedBytes {
       close()
       onEvent(.error("网络未能及时接收音频"))
@@ -184,50 +174,5 @@ final class GeminiClient {
     queuedBytes = 0
     socket?.cancel(with: .goingAway, reason: nil)
     socket = nil
-  }
-
-  /// Performs a live WebSocket handshake against Gemini Live to validate the API key and measure RTT.
-  static func verifyAPIKey(
-    _ key: String,
-    transport: @escaping @Sendable (URLRequest) -> URLSessionWebSocketTask = {
-      URLSession.shared.webSocketTask(with: $0)
-    }
-  ) async -> Result<Int, MurmurError> {
-    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return .failure(MurmurError("API Key 不能为空")) }
-    guard !Task.isCancelled else { return .failure(MurmurError("验证已取消")) }
-
-    let start = ContinuousClock.now
-    let client = GeminiClient(mode: .verbatim, transport: transport)
-
-    let (events, continuation) = AsyncStream<GeminiEvent>.makeStream()
-    client.onEvent = { continuation.yield($0) }
-    let connection = Task { await client.run(key: trimmed) }
-    let timeout = Task {
-      try await Task.sleep(for: .seconds(8))
-      continuation.yield(.error("连接超时"))
-    }
-    defer {
-      timeout.cancel()
-      connection.cancel()
-      client.close()
-      continuation.finish()
-    }
-    for await event in events {
-      guard !Task.isCancelled else { break }
-      switch event {
-      case .ready:
-        let elapsed = start.duration(to: .now)
-        let ms = Int(
-          elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
-        )
-        return .success(max(1, ms))
-      case .error(let msg):
-        return .failure(MurmurError(msg))
-      default:
-        break
-      }
-    }
-    return .failure(MurmurError("验证已取消"))
   }
 }

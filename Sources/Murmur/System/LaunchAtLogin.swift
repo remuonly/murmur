@@ -19,7 +19,7 @@ enum LaunchAtLogin {
         }
       }
     } catch {
-      // Ignore registration failure when running ad-hoc outside Applications.
+      // Ignore registration failure when running ad-hoc outside /Applications.
     }
     if enabled && service.status == .requiresApproval {
       SMAppService.openSystemSettingsLoginItems()

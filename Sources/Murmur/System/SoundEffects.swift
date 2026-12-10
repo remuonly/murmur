@@ -7,6 +7,7 @@ enum SoundCue: CaseIterable, Sendable {
   case stop
   case cancel
   case copied
+  case error
 }
 
 @MainActor
@@ -41,34 +42,35 @@ final class SoundEffects: NSObject, NSSoundDelegate {
     let samples: [Float]
     switch cue {
     case .start:
-      // Warm, tactile, crisp macOS-style muted marimba/felt tap (no sci-fi pitch glide)
       samples = tactileTap(
-        duration: 0.055, sampleRate: sr, freq: 523.25, overtone: 1.5, gain: 0.085)
+        duration: 0.052, sampleRate: sr, freq: 523.25, overtone: 1.5, gain: 0.080)
     case .lockHandsFree:
-      // Clean, subtle double-tap chime (C5 -> G5, pure steady pitches)
       let first = tactileTap(
-        duration: 0.048, sampleRate: sr, freq: 523.25, overtone: 2.0, gain: 0.075)
-      let gap = [Float](repeating: 0, count: Int(sr * 0.022))
+        duration: 0.045, sampleRate: sr, freq: 523.25, overtone: 2.0, gain: 0.072)
+      let gap = [Float](repeating: 0, count: Int(sr * 0.020))
       let second = tactileTap(
-        duration: 0.068, sampleRate: sr, freq: 783.99, overtone: 2.0, gain: 0.075)
+        duration: 0.064, sampleRate: sr, freq: 783.99, overtone: 2.0, gain: 0.072)
       samples = first + gap + second
     case .stop:
-      // Quiet, grounded low muted release tap (F4)
       samples = tactileTap(
-        duration: 0.048, sampleRate: sr, freq: 349.23, overtone: 1.5, gain: 0.080)
+        duration: 0.046, sampleRate: sr, freq: 349.23, overtone: 1.5, gain: 0.075)
     case .cancel:
-      // Soft damped low thud (C4)
       samples = tactileTap(
-        duration: 0.052, sampleRate: sr, freq: 261.63, overtone: 1.25, gain: 0.070)
+        duration: 0.050, sampleRate: sr, freq: 261.63, overtone: 1.25, gain: 0.068)
     case .copied:
-      // Airy, whisper-light crystal confirmation (G5)
       samples = tactileTap(
-        duration: 0.072, sampleRate: sr, freq: 783.99, overtone: 2.0, gain: 0.072)
+        duration: 0.068, sampleRate: sr, freq: 783.99, overtone: 2.0, gain: 0.070)
+    case .error:
+      let first = tactileTap(
+        duration: 0.050, sampleRate: sr, freq: 246.94, overtone: 1.2, gain: 0.070)
+      let gap = [Float](repeating: 0, count: Int(sr * 0.032))
+      let second = tactileTap(
+        duration: 0.062, sampleRate: sr, freq: 196.00, overtone: 1.2, gain: 0.072)
+      samples = first + gap + second
     }
     return wavData(samples: samples, sampleRate: UInt32(sr))
   }
 
-  /// Generates a clean, natural damped percussive resonance with a warm fundamental and gentle decaying overtone.
   private static func tactileTap(
     duration: Double, sampleRate: Double, freq: Double, overtone: Double, gain: Double
   ) -> [Float] {
@@ -77,7 +79,6 @@ final class SoundEffects: NSObject, NSSoundDelegate {
     for i in 0..<count {
       let t = Double(i) / sampleRate
       let u = Double(i) / Double(max(1, count - 1))
-      // Ultra-smooth 3ms rounded attack (zero click pop) + natural exponential wooden/felt decay
       let attack = min(1.0, t / 0.0035)
       let smoothAttack = 0.5 - 0.5 * cos(attack * .pi)
       let fundamentalEnv = exp(-t * 58.0) * (1.0 - pow(u, 4.0))

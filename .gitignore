@@ -36,6 +36,9 @@ xcuserdata/
 .env.*
 *.local.json
 *.p12
+*.pem
+*.key
 *.mobileprovision
+config.json
 
 /dist/

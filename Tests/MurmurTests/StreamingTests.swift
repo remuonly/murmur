@@ -1,24 +1,24 @@
 import AppKit
 import Foundation
 import Network
-import XCTest
+import Testing
 
 @testable import Murmur
 
-private final class Peer: @unchecked Sendable {
+private final class LoopbackWebSocketPeer: @unchecked Sendable {
   let listener: NWListener
-  let queue = DispatchQueue(label: "murmur.tests.socket")
+  let queue = DispatchQueue(label: "murmur.tests.websocket")
   var connection: NWConnection?
-  let response: @Sendable (JSONObject) -> [JSONObject]
+  let handler: @Sendable (JSONObject) -> [JSONObject]
 
-  init(response: @escaping @Sendable (JSONObject) -> [JSONObject]) throws {
-    self.response = response
-    let options = NWProtocolWebSocket.Options()
-    options.autoReplyPing = true
-    let parameters = NWParameters.tcp
-    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-    parameters.defaultProtocolStack.applicationProtocols.insert(options, at: 0)
-    listener = try NWListener(using: parameters)
+  init(handler: @escaping @Sendable (JSONObject) -> [JSONObject]) throws {
+    self.handler = handler
+    let ws = NWProtocolWebSocket.Options()
+    ws.autoReplyPing = true
+    let params = NWParameters.tcp
+    params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+    listener = try NWListener(using: params)
   }
 
   func start() async throws -> URL {
@@ -29,35 +29,35 @@ private final class Peer: @unchecked Sendable {
         case .ready:
           self.listener.stateUpdateHandler = nil
           done.resume(returning: URL(string: "ws://127.0.0.1:\(self.listener.port!.rawValue)")!)
-        case .failed(let e):
+        case .failed(let error):
           self.listener.stateUpdateHandler = nil
-          done.resume(throwing: e)
-        default: break
+          done.resume(throwing: error)
+        default:
+          break
         }
       }
-      listener.newConnectionHandler = { [weak self] connection in
+      listener.newConnectionHandler = { [weak self] conn in
         guard let self else { return }
-        self.connection = connection
-        connection.start(queue: self.queue)
-        self.read(connection)
+        self.connection = conn
+        conn.start(queue: self.queue)
+        self.readLoop(conn)
       }
       listener.start(queue: queue)
     }
   }
 
-  func read(_ connection: NWConnection) {
-    connection.receiveMessage { [weak self] data, _, _, error in
+  private func readLoop(_ conn: NWConnection) {
+    conn.receiveMessage { [weak self] data, _, _, error in
       guard let self, error == nil, let data,
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject
       else { return }
-      for reply in self.response(obj) {
-        let content = try! JSONSerialization.data(withJSONObject: reply)
-        let context = NWConnection.ContentContext(
+      for reply in self.handler(obj) {
+        let bytes = try! JSONSerialization.data(withJSONObject: reply)
+        let ctx = NWConnection.ContentContext(
           identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
-        connection.send(
-          content: content, contentContext: context, isComplete: true, completion: .idempotent)
+        conn.send(content: bytes, contentContext: ctx, isComplete: true, completion: .idempotent)
       }
-      self.read(connection)
+      self.readLoop(conn)
     }
   }
 
@@ -69,27 +69,89 @@ private final class Peer: @unchecked Sendable {
   }
 }
 
-final class StreamingTests: XCTestCase {
-  @MainActor
-  func testResumeWhileEndCallbackRunsPreservesFrameOrder() async throws {
-    let peer = try Peer { obj in
-      if obj["setup"] != nil { return [["setupComplete": [:]]] }
+@Suite("Gemini & OpenAI Live Streaming Protocols (Route 1)")
+@MainActor
+struct StreamingTests {
+  // MARK: - Google Gemini Live
+
+  @Test("Gemini VERBATIM setup, 16kHz PCM stream, and instant turnComplete delivery")
+  func geminiVerbatimStream() async throws {
+    let peer = try LoopbackWebSocketPeer { obj in
+      if let setup = obj["setup"] as? JSONObject {
+        #expect(setup["model"] as? String == "models/gemini-3.5-transcribe-live")
+        #expect(
+          (setup["inputAudioTranscription"] as? JSONObject)?["mode"] as? String == "VERBATIM")
+        return [["setupComplete": [:]]]
+      }
       let input = obj["realtimeInput"] as? JSONObject
-      let payload = (input?["audio"] as? JSONObject)?["data"] as? String
-      let text = payload ?? "end"
-      return [["serverContent": ["inputTranscription": ["text": text]]]]
+      if input?["audioStreamEnd"] as? Bool == true {
+        return [
+          ["serverContent": ["inputTranscription": ["text": "百分之五十"]]],
+          ["serverContent": ["turnComplete": true]],
+        ]
+      }
+      #expect((input?["audio"] as? JSONObject)?["mimeType"] as? String == "audio/pcm;rate=16000")
+      return [
+        ["serverContent": ["interimInputTranscription": ["text": "应被忽略的中间态"]]],
+        ["serverContent": ["inputTranscription": ["text": "嗯，我改一下，"]]],
+      ]
     }
     let url = try await peer.start()
     defer { peer.stop() }
-    let client = GeminiClient(mode: .verbatim) { _ in URLSession.shared.webSocketTask(with: url) }
+
+    let name = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: name))
+    let board = NSPasteboard.withUniqueName()
+    let (store, dir) = DeliveryTests.makeIsolatedConfigStore()
+    defer {
+      store.stopWatching()
+      defaults.removePersistentDomain(forName: name)
+      board.releaseGlobally()
+      try? FileManager.default.removeItem(at: dir)
+    }
+    let engine = DictationEngine(
+      configStore: store, defaults: defaults, clipboard: ClipboardVault(board: board))
+    defer { engine.cancel() }
+
+    let client = GeminiTranscriber { request in
+      #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "gem-key")
+      return URLSession.shared.webSocketTask(with: url)
+    }
+    engine.phase = .listening
+    engine.attach(client)
+    client.appendAudio(Data([1, 2]))
+    let runTask = Task { await client.run(key: "gem-key") }
+    engine.finish()
+
+    for _ in 0..<60 where engine.phase == .finalizing {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(board.string(forType: .string) == "嗯，我改一下，百分之五十")
+    #expect(engine.lastTranscript?.text == "嗯，我改一下，百分之五十")
+    #expect(engine.lastTranscript?.provider == .gemini)
+    client.close()
+    await runTask.value
+  }
+
+  @Test("Gemini resumeAudio preserves strict pre-roll frame and end-marker ordering")
+  func geminiResumePreservesOrder() async throws {
+    let peer = try LoopbackWebSocketPeer { obj in
+      if obj["setup"] != nil { return [["setupComplete": [:]]] }
+      let input = obj["realtimeInput"] as? JSONObject
+      let payload = (input?["audio"] as? JSONObject)?["data"] as? String
+      return [["serverContent": ["inputTranscription": ["text": (payload ?? "end") + "|"]]]]
+    }
+    let url = try await peer.start()
+    defer { peer.stop() }
+
+    let client = GeminiTranscriber { _ in URLSession.shared.webSocketTask(with: url) }
     defer { client.close() }
-    let done = expectation(description: "收到两段音频和两次结束标记")
-    var events: [String] = []
+
+    var latest = ""
     var endCount = 0
     client.onEvent = { event in
-      if case .finalAppend(let text) = event {
-        events.append(text)
-        if events.count == 5 { done.fulfill() }
+      if case .transcript(let text) = event {
+        latest = text
       }
     }
     client.onEndSent = {
@@ -102,205 +164,172 @@ final class StreamingTests: XCTestCase {
       }
     }
     defer { client.onEndSent = {} }
+
     client.appendAudio(Data([1]))
     client.appendAudio(Data([2]))
     client.finish()
+
     let connection = Task { await client.run(key: "test") }
-    await fulfillment(of: [done], timeout: 3)
-    XCTAssertEqual(events, ["AQ==", "Ag==", "end", "Aw==", "end"])
-    XCTAssertEqual(endCount, 2)
+    let expected = "AQ==|Ag==|end|Aw==|end|"
+    for _ in 0..<80 where latest != expected {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(latest == expected)
+    #expect(endCount == 2)
     client.close()
     await connection.value
   }
 
-  @MainActor
-  func testBufferOverflowIsTerminalAndReportedOnce() {
-    let client = GeminiClient(mode: .verbatim)
-    var events: [GeminiEvent] = []
+  @Test("Gemini 8s pre-roll overflow closes and reports exactly once")
+  func geminiPreRollOverflow() {
+    let client = GeminiTranscriber()
+    var events: [TranscriberEvent] = []
     client.onEvent = { events.append($0) }
     client.appendAudio(Data(repeating: 0, count: 256_000))
     client.appendAudio(Data())
-    XCTAssertTrue(events.isEmpty)
+    #expect(events.isEmpty)
     client.appendAudio(Data([1, 2]))
     client.appendAudio(Data([3, 4]))
-    XCTAssertTrue(client.closed)
-    XCTAssertEqual(events.count, 1)
+    #expect(client.closed)
+    #expect(events.count == 1)
   }
 
-  @MainActor
-  func testCancellationInterruptsPendingVerification() async throws {
-    let handshake = expectation(description: "收到握手请求")
-    let peer = try Peer { _ in
-      handshake.fulfill()
-      return []
+  // MARK: - OpenAI Realtime Transcription
+
+  @Test("OpenAI 24kHz Realtime protocol deduplicates delta + completed transcripts")
+  func openAIRealtimeProtocol() async throws {
+    let peer = try LoopbackWebSocketPeer { obj in
+      guard let type = obj["type"] as? String else { return [] }
+      switch type {
+      case "session.update":
+        let session = obj["session"] as? JSONObject
+        #expect(session?["type"] as? String == "transcription")
+        let audioIn = (session?["audio"] as? JSONObject)?["input"] as? JSONObject
+        #expect((audioIn?["format"] as? JSONObject)?["rate"] as? Int == 24_000)
+        #expect(
+          (audioIn?["transcription"] as? JSONObject)?["model"] as? String == "gpt-live-transcribe")
+        #expect(audioIn?["turn_detection"] is NSNull)
+        return [["type": "session.updated"]]
+
+      case "input_audio_buffer.append":
+        #expect(obj["audio"] as? String != nil)
+        return [
+          [
+            "type": "conversation.item.input_audio_transcription.delta",
+            "item_id": "item_1",
+            "delta": "嗯，先别动",
+          ]
+        ]
+
+      case "input_audio_buffer.commit":
+        return [
+          [
+            "type": "conversation.item.input_audio_transcription.delta",
+            "item_id": "item_1",
+            "delta": "生产环境",
+          ],
+          [
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item_1",
+            "transcript": "嗯，先别动生产环境",
+          ],
+        ]
+
+      default:
+        return []
+      }
     }
     let url = try await peer.start()
     defer { peer.stop() }
-    let check = Task {
-      await GeminiClient.verifyAPIKey("test") { _ in URLSession.shared.webSocketTask(with: url) }
-    }
-    await fulfillment(of: [handshake], timeout: 3)
-    let start = ContinuousClock.now
-    check.cancel()
-    guard case .failure(let reason) = await check.value else { return XCTFail("应返回取消") }
-    XCTAssertEqual(reason.errorDescription, "验证已取消")
-    XCTAssertLessThan(start.duration(to: .now), .seconds(1))
-  }
 
-  @MainActor
-  func testUnconfirmedTailAndSilenceAtObservationDeadline() {
-    DeliveryTests.withIsolatedState { state in
-      state.phase = .finalizing
-      state.concludeObservation()
-      XCTAssertEqual(state.phase, .idle)
-      XCTAssertTrue(state.drafts.isEmpty)
-      for interim in ["", "别发"] {
-        state.phase = .finalizing
-        state.final = "我想"
-        state.interim = interim
-        state.lastConfirmation = .now
-        state.lastVoice = interim.isEmpty ? .distantFuture : .distantPast
-        state.concludeObservation()
-        XCTAssertEqual(state.phase, .review)
-        XCTAssertEqual(state.drafts.first?.text, "我想" + interim)
-        XCTAssertNil(state.clipboard.board.string(forType: .string))
-        state.cancel()
-      }
-    }
-  }
-
-  @MainActor
-  func testPrefixAndModeSurviveMultipleFinalsAndPreferenceChange() {
-    DeliveryTests.withIsolatedState { state in
-      for mode in TranscriptionMode.allCases {
-        state.phase = .review
-        state.final = "前"
-        state.interim = "段。"
-        XCTAssertNil(state.prepareTranscript(resume: true))
-        let client = GeminiClient(mode: mode)
-        state.attach(client)
-        state.phase = .finalizing
-        client.onEvent(.interim("预测"))
-        client.finish()
-        let generation = state.generation
-        XCTAssertTrue(state.prepareTranscript(resume: true) === client)
-        XCTAssertGreaterThan(state.generation, generation)
-        XCTAssertFalse(client.ending)
-        XCTAssertEqual(state.interim, "预测")
-        client.onEvent(mode.isSmart ? .finalReplace("甲") : .finalAppend("甲"))
-        client.onEvent(mode.isSmart ? .finalReplace("甲乙") : .finalAppend("乙"))
-        client.onEvent(.turnComplete)
-        XCTAssertEqual(state.phase, .finalizing)
-        XCTAssertEqual(state.final, "前段。甲乙")
-        XCTAssertEqual(state.interim, "")
-        state.mode = mode.isSmart ? .verbatim : .smart
-        state.enterReview("测试")
-        XCTAssertEqual(state.drafts.first?.mode, mode)
-        state.cancel()
-      }
-    }
-  }
-
-  @MainActor
-  func testShortPhraseSurvivesSlowHandshakeAfterRelease() async throws {
-    let peer = try Peer { obj in
-      if obj["setup"] != nil {
-        Thread.sleep(forTimeInterval: 1.4)
-        return [["setupComplete": [:]]]
-      }
-      if (obj["realtimeInput"] as? JSONObject)?["audioStreamEnd"] as? Bool == true {
-        return [["serverContent": ["inputTranscription": ["text": "先别上线"]]]]
-      }
-      return []
-    }
-    let url = try await peer.start()
-    defer { peer.stop() }
     let name = UUID().uuidString
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+    let defaults = try #require(UserDefaults(suiteName: name))
     let board = NSPasteboard.withUniqueName()
-    let state = Coordinator(defaults: defaults, clipboard: ClipboardVault(board: board))
-    state.soundEnabled = false
+    let openaiConfig = MurmurConfig(
+      provider: .openai,
+      openai: ProviderSettings(apiKey: "sk-test", model: "gpt-live-transcribe", baseURL: ""),
+      audio: AudioSettings(inputDevice: "default", soundEffects: false)
+    )
+    let (store, dir) = DeliveryTests.makeIsolatedConfigStore(config: openaiConfig)
     defer {
-      state.cancel()
+      store.stopWatching()
       defaults.removePersistentDomain(forName: name)
       board.releaseGlobally()
+      try? FileManager.default.removeItem(at: dir)
     }
-    let client = GeminiClient(mode: .verbatim) { _ in URLSession.shared.webSocketTask(with: url) }
-    state.phase = .listening
-    state.attach(client)
-    client.appendAudio(Data([0, 1]))
-    Task { await client.run(key: "test") }
-    state.finish()
-    for _ in 0..<60 where state.phase == .finalizing {
-      try await Task.sleep(for: .milliseconds(100))
+    let engine = DictationEngine(
+      configStore: store, defaults: defaults, clipboard: ClipboardVault(board: board))
+    defer { engine.cancel() }
+
+    let client = OpenAITranscriber(model: "gpt-live-transcribe") { request in
+      #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
+      return URLSession.shared.webSocketTask(with: url)
     }
-    XCTAssertEqual(state.drafts.first?.destination, .clipboard)
-    XCTAssertEqual(board.string(forType: .string), "先别上线")
+    engine.phase = .listening
+    engine.attach(client)
+    client.appendAudio(Data([10, 20, 30, 40]))
+    let runTask = Task { await client.run(key: "sk-test") }
+    engine.finish()
+
+    for _ in 0..<60 where engine.phase == .finalizing {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(board.string(forType: .string) == "嗯，先别动生产环境")
+    #expect(engine.lastTranscript?.provider == .openai)
+    client.close()
+    await runTask.value
   }
 
-  @MainActor
-  func testGeminiModesAndAudioEnd() async throws {
-    for mode in TranscriptionMode.allCases {
-      let peer = try Peer { obj in
-        if let setup = obj["setup"] as? JSONObject {
-          XCTAssertEqual(
-            (setup["inputAudioTranscription"] as? JSONObject)?["mode"] as? String,
-            mode.rawValue)
-          return [["setupComplete": [:]]]
-        }
-        let input = obj["realtimeInput"] as? JSONObject
-        if input?["audioStreamEnd"] as? Bool == true {
-          return [["serverContent": ["inputTranscription": ["text": "嗯，先别上线"]]]]
-        }
-        XCTAssertEqual(
-          (input?["audio"] as? JSONObject)?["mimeType"] as? String,
-          "audio/pcm;rate=16000")
-        return [["serverContent": ["interimInputTranscription": ["text": "嗯"]]]]
+  @Test("OpenAI multiple transcription items concatenate in arrival order")
+  func openAIMultipleItemsOrder() async throws {
+    let peer = try LoopbackWebSocketPeer { obj in
+      guard let type = obj["type"] as? String else { return [] }
+      if type == "session.update" { return [["type": "session.updated"]] }
+      if type == "input_audio_buffer.commit" {
+        return [
+          [
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item_1",
+            "transcript": "第一句，",
+          ],
+          [
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item_2",
+            "transcript": "第二句。",
+          ],
+        ]
       }
-      let url = try await peer.start()
-      defer { peer.stop() }
-      let client = GeminiClient(mode: mode) { _ in
-        URLSession.shared.webSocketTask(with: url)
-      }
-      let done = expectation(description: "定稿")
-      var events: [GeminiEvent] = []
-      client.onEvent = { event in
-        events.append(event)
-        switch event {
-        case .finalAppend, .finalReplace, .error:
-          done.fulfill()
-          client.close()
-        default: break
-        }
-      }
-      client.appendAudio(Data([1, 2]))
-      client.finish()
-      Task { await client.run(key: "test") }
-      await fulfillment(of: [done], timeout: 5)
-      let expectedFinal: GeminiEvent =
-        mode.isSmart ? .finalReplace("嗯，先别上线") : .finalAppend("嗯，先别上线")
-      XCTAssertEqual(events, [.ready, .interim("嗯"), expectedFinal])
-    }
-  }
-
-  @MainActor
-  func testLiveKeyVerificationMeasuresRTT() async throws {
-    let peer = try Peer { obj in
-      if obj["setup"] != nil { return [["setupComplete": [:]]] }
       return []
     }
     let url = try await peer.start()
     defer { peer.stop() }
 
-    let result = await GeminiClient.verifyAPIKey("mock-key") { request in
-      XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "mock-key")
-      return URLSession.shared.webSocketTask(with: url)
+    let client = OpenAITranscriber { _ in URLSession.shared.webSocketTask(with: url) }
+    defer { client.close() }
+    var latest = ""
+    client.onEvent = { event in
+      if case .transcript(let text) = event { latest = text }
     }
-    switch result {
-    case .success(let ms):
-      XCTAssertGreaterThan(ms, 0)
-    case .failure(let err):
-      XCTFail("Expected live key verification to succeed: \(err)")
+    client.appendAudio(Data([1, 2]))
+    client.finish()
+    let task = Task { await client.run(key: "sk-test") }
+    for _ in 0..<80 where latest != "第一句，第二句。" {
+      try await Task.sleep(for: .milliseconds(25))
     }
+    #expect(latest == "第一句，第二句。")
+    client.close()
+    await task.value
+  }
+
+  @Test("OpenAI 8s 24kHz pre-roll buffer limit is 384KB")
+  func openAIPreRollOverflow() {
+    let client = OpenAITranscriber()
+    var events: [TranscriberEvent] = []
+    client.onEvent = { events.append($0) }
+    client.appendAudio(Data(repeating: 0, count: 384_000))
+    #expect(events.isEmpty)
+    client.appendAudio(Data([1, 2]))
+    #expect(client.closed)
+    #expect(events.count == 1)
   }
 }

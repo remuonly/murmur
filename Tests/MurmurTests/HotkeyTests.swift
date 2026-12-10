@@ -1,15 +1,18 @@
 import AppKit
-import XCTest
+import Testing
 
 @testable import Murmur
 
-final class HotkeyTests: XCTestCase {
+@Suite("Hotkey & Gesture State Machine")
+@MainActor
+struct HotkeyTests {
   private func event(
-    _ type: NSEvent.EventType, code: UInt16, fn: Bool, time: TimeInterval,
+    _ type: NSEvent.EventType,
+    code: UInt16,
+    fn: Bool,
+    time: TimeInterval,
     modifiers: NSEvent.ModifierFlags = []
-  )
-    -> NSEvent
-  {
+  ) -> NSEvent {
     NSEvent.keyEvent(
       with: type,
       location: .zero,
@@ -24,132 +27,123 @@ final class HotkeyTests: XCTestCase {
     )!
   }
 
-  @MainActor
-  func testExactTapBoundaryAndLockedLongPress() {
-    DeliveryTests.withIsolatedState { state in
-      for (end, locked, expectedPhase) in [
-        (1.30, false, DictationPhase.listening),
-        (1.301, false, .finalizing), (2.0, true, .listening),
-      ] {
-        state.phase = .listening
-        state.fnPhysicallyDown = true
-        state.pressedAt = 1
-        state.lockedDuringPress = locked
-        state.handleKeyEvent(event(.flagsChanged, code: 63, fn: false, time: end))
-        XCTAssertEqual(state.phase, expectedPhase)
-        XCTAssertEqual(state.handsFree, expectedPhase == .listening)
-        state.cancel()
-      }
+  @Test("Fn tap <= 300ms locks hands-free; hold > 300ms finishes on release")
+  func tapVsHoldBoundary() {
+    DeliveryTests.withIsolatedEngine { engine in
+      engine.phase = .listening
+      engine.fnPhysicallyDown = true
+      engine.pressedAt = 1.0
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.30))
+      #expect(engine.phase == .listening)
+      #expect(engine.handsFree == true)
+      engine.cancel()
+
+      engine.phase = .listening
+      engine.fnPhysicallyDown = true
+      engine.pressedAt = 1.0
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.301))
+      #expect(engine.phase == .finalizing)
+      #expect(engine.handsFree == false)
+      engine.cancel()
     }
   }
 
-  @MainActor
-  func testModifiedFnAndSettingsTestDoNotArmDictation() {
-    DeliveryTests.withIsolatedState { state in
-      state.settingsFnTestActive = true
-      state.settingsWindowIsKey = { true }
+  @Test("Modified Fn combos do not trigger dictation")
+  func modifiedFnIsIgnored() {
+    DeliveryTests.withIsolatedEngine { engine in
       for flag: NSEvent.ModifierFlags in [.command, .control, .option, .shift] {
-        state.handleKeyEvent(event(.flagsChanged, code: 63, fn: true, time: 1, modifiers: flag))
-        state.handleKeyEvent(event(.flagsChanged, code: 63, fn: false, time: 1.1))
-        XCTAssertEqual(state.fnTestGesture, "")
-        XCTAssertNil(state.pressedAt)
+        engine.handleKeyEvent(
+          event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 1.0, modifiers: flag))
+        engine.handleKeyEvent(
+          event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.1))
+        #expect(engine.phase == .idle)
+        #expect(engine.pressedAt == nil)
       }
-      state.handleKeyEvent(event(.flagsChanged, code: 63, fn: true, time: 1))
-      XCTAssertEqual(state.fnTestGesture, "hold")
-      XCTAssertNil(state.pressedAt)
-      state.settingsFnTestActive = false
-      state.handleKeyEvent(event(.flagsChanged, code: 63, fn: false, time: 1.2))
-      XCTAssertEqual(state.phase, .idle)
-      XCTAssertEqual(state.fnTestGesture, "")
     }
   }
 
-  @MainActor
-  func testLostReleaseAndFunctionCombinations() {
-    DeliveryTests.withIsolatedState { state in
+  @Test("Fn + Delete / Arrow / F-keys silently cancel without leaving a trace")
+  func systemCombosSilentlyCancel() {
+    DeliveryTests.withIsolatedEngine { engine in
       for key: UInt16 in [51, 123, 122, 111] {
-        state.phase = .listening
-        state.pressedAt = 1
-        state.fnPhysicallyDown = true
-        state.handleKeyEvent(event(.keyDown, code: key, fn: true, time: 1.1))
-        state.handleKeyEvent(event(.flagsChanged, code: 63, fn: false, time: 1.2))
-        XCTAssertEqual(state.phase, .idle)
-        XCTAssertTrue(state.drafts.isEmpty)
+        engine.phase = .listening
+        engine.pressedAt = 1.0
+        engine.fnPhysicallyDown = true
+        engine.handleKeyEvent(event(.keyDown, code: key, fn: true, time: 1.05))
+        engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.15))
+        #expect(engine.phase == .idle)
+        #expect(engine.lastTranscript == nil)
       }
-      state.phase = .listening
-      state.handsFree = true
-      state.pressedAt = 2
-      state.stopOnRelease = true
-      state.hotkeyInterrupted()
-      XCTAssertNil(state.pressedAt)
-      XCTAssertFalse(state.fnPhysicallyDown)
-      XCTAssertEqual(state.phase, .listening)
     }
   }
 
-  @MainActor
-  func testPreviewIsExcludedFromHandsFreeCutoff() {
-    DeliveryTests.withIsolatedState { state in
-      state.phase = .listening
-      state.handsFree = true
-      state.previewActive = true
-      state.finishIfExpired(now: state.expires)
-      XCTAssertEqual(state.phase, .listening)
-      state.previewActive = false
-      state.finishIfExpired(now: state.expires)
-      XCTAssertEqual(state.phase, .finalizing)
+  @Test("Fn + Arrow during hands-free preserves active dictation")
+  func fnArrowDuringHandsFreePreservesSession() {
+    DeliveryTests.withIsolatedEngine { engine in
+      engine.phase = .listening
+      engine.handsFree = true
+      engine.transcript = "先别上线"
+
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 1.0))
+      engine.handleKeyEvent(event(.keyDown, code: 123, fn: true, time: 1.05))
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.1))
+
+      #expect(engine.phase == .listening)
+      #expect(engine.transcript == "先别上线")
+      #expect(engine.clipboard.board.string(forType: .string) == nil)
+
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 2.0))
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 2.1))
+      #expect(engine.phase == .finalizing)
     }
   }
 
-  @MainActor
-  func testFnArrowDuringHandsFreePreservesSession() {
-    let name = UUID().uuidString
-    let defaults = UserDefaults(suiteName: name)!
-    let board = NSPasteboard.withUniqueName()
-    defer {
-      defaults.removePersistentDomain(forName: name)
-      board.releaseGlobally()
+  @Test("Esc cancels active session cleanly")
+  func escCancelsWithoutLeavingTrace() {
+    DeliveryTests.withIsolatedEngine { engine in
+      engine.phase = .listening
+      engine.transcript = "不应留下的内容"
+      engine.handleKeyEvent(event(.keyDown, code: HotkeyMonitor.escKeyCode, fn: false, time: 1.0))
+      #expect(engine.phase == .idle)
+      #expect(engine.transcript.isEmpty)
+      #expect(engine.lastTranscript == nil)
+      #expect(engine.clipboard.board.string(forType: .string) == nil)
     }
-    let state = Coordinator(defaults: defaults, clipboard: ClipboardVault(board: board))
-    state.soundEnabled = false
-    state.phase = .listening
-    state.handsFree = true
-    state.final = "先别上线"
-    state.interim = "等我确认"
-
-    state.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 1))
-    state.handleKeyEvent(event(.keyDown, code: 123, fn: true, time: 1.05))
-    state.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.1))
-
-    XCTAssertEqual(state.phase, .listening)
-    XCTAssertEqual(state.final, "先别上线")
-    XCTAssertEqual(state.interim, "等我确认")
-    XCTAssertTrue(state.drafts.isEmpty)
-    XCTAssertNil(board.string(forType: .string))
-
-    // The next standalone Fn tap still ends the hands-free session.
-    state.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 2))
-    state.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 2.1))
-    XCTAssertEqual(state.phase, .finalizing)
-    state.cancel()
   }
 
-  @MainActor
-  func testEscCancelsActiveSession() {
-    let name = UUID().uuidString
-    let defaults = UserDefaults(suiteName: name)!
-    let board = NSPasteboard.withUniqueName()
-    defer {
-      defaults.removePersistentDomain(forName: name)
-      board.releaseGlobally()
+  @Test("Tap interruption and 5-minute hands-free fuse behave safely")
+  func interruptionAndTimeout() {
+    DeliveryTests.withIsolatedEngine { engine in
+      engine.phase = .listening
+      engine.handsFree = true
+      engine.pressedAt = 2.0
+      engine.stopOnRelease = true
+      engine.hotkeyInterrupted()
+      #expect(engine.pressedAt == nil)
+      #expect(engine.fnPhysicallyDown == false)
+      #expect(engine.phase == .listening)
+
+      engine.finishIfExpired(now: engine.expires)
+      #expect(engine.phase == .finalizing)
     }
-    let state = Coordinator(defaults: defaults, clipboard: ClipboardVault(board: board))
-    state.soundEnabled = false
-    state.phase = .listening
-    state.final = "不该留下的内容"
-    state.handleKeyEvent(event(.keyDown, code: HotkeyMonitor.escKeyCode, fn: false, time: 1))
-    XCTAssertEqual(state.phase, .idle)
-    XCTAssertEqual(state.final, "")
-    XCTAssertTrue(state.drafts.isEmpty)
+  }
+
+  @Test("Transient notice never blocks the next Fn press")
+  func noticeNeverBlocksNextFnPress() {
+    let emptyKeyConfig = MurmurConfig(
+      provider: .gemini,
+      gemini: ProviderSettings(apiKey: "", model: "", baseURL: ""),
+      openai: ProviderSettings(apiKey: "", model: "", baseURL: ""),
+      audio: AudioSettings(inputDevice: "default", soundEffects: false),
+      launchAtLogin: false
+    )
+    DeliveryTests.withIsolatedEngine(config: emptyKeyConfig) { engine in
+      engine.showNotice(.error("上次网络抖动"))
+      #expect(engine.phase == .notice(.error("上次网络抖动")))
+
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 1.0))
+      #expect(engine.phase == .notice(.missingKey(.gemini)))
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.1))
+    }
   }
 }

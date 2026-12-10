@@ -15,10 +15,10 @@ func axIsSettable(_ element: AXUIElement, _ name: String) -> Bool {
     && writable.boolValue
 }
 
-enum FocusStrategy: Equatable {
-  /// Native AppKit/standard field where AXValue + AXSelectedTextRange are readable for verification.
+enum FocusStrategy: Equatable, Sendable {
+  /// Native AppKit / standard field where AXValue + AXSelectedTextRange verify insertion.
   case axVerified
-  /// Modern Electron / Browser / Terminal / custom editor where paste succeeds via Cmd+V even without readable AXValue.
+  /// Modern Electron / Browser / Terminal / custom editor where Cmd+V inserts directly.
   case blindPaste
 }
 
@@ -28,7 +28,6 @@ struct FocusSnapshot {
   let app: pid_t
   let bundleID: String?
   let strategy: FocusStrategy
-  let initialValueLength: Int?
   var window: AXUIElement? = nil
 
   private static let terminalBundleIDs: Set<String> = [
@@ -55,14 +54,17 @@ struct FocusSnapshot {
     "com.anthropic.claudefordesktop",
     "com.openai.chat",
     "md.obsidian",
+    "com.electron.lark",
+    "com.bytedance.lark",
+    "com.tencent.xinWeChat",
+    "ru.keepcoder.Telegram",
   ]
 
   static func current() -> FocusSnapshot? {
     guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
       let frontApp = NSWorkspace.shared.frontmostApplication
-    else {
-      return nil
-    }
+    else { return nil }
+
     let pid = frontApp.processIdentifier
     if pid == ProcessInfo.processInfo.processIdentifier { return nil }
 
@@ -70,7 +72,7 @@ struct FocusSnapshot {
     let axApp = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(axApp, 0.15)
 
-    // Wake up Chromium / Electron accessibility trees when needed (safe no-op elsewhere).
+    // Wake Chromium / Electron accessibility trees when needed (safe no-op elsewhere).
     var field = elementAttribute(axApp, kAXFocusedUIElementAttribute)
     let initialRole = field.flatMap { axAttribute($0, kAXRoleAttribute) as? String }
     if initialRole == nil || initialRole == "AXWindow" {
@@ -79,57 +81,53 @@ struct FocusSnapshot {
     }
     let window = elementAttribute(axApp, kAXFocusedWindowAttribute)
 
-    // Never auto-inject into password fields.
-    if let field {
-      AXUIElementSetMessagingTimeout(field, 0.15)
-      let role = axAttribute(field, kAXRoleAttribute) as? String ?? ""
-      guard !role.isEmpty, isSafeInput(field, role: role),
-        axAttribute(field, kAXEnabledAttribute) as? Bool != false
-      else { return nil }
+    guard let field else { return nil }
+    AXUIElementSetMessagingTimeout(field, 0.15)
 
-      let isStandardTextRole =
-        [
-          "AXTextArea", "AXTextField", "AXComboBox", "AXSearchField",
-        ].contains(role)
+    let role = axAttribute(field, kAXRoleAttribute) as? String ?? ""
+    guard !role.isEmpty, isSafeInput(field, role: role),
+      axAttribute(field, kAXEnabledAttribute) as? Bool != false
+    else { return nil }
 
-      let writableSelection = axIsSettable(field, kAXSelectedTextAttribute)
-      let writableValue = axIsSettable(field, kAXValueAttribute)
-      let editableFlag = (axAttribute(field, "AXEditable") as? Bool) == true
-      let hasSelectionRange = axAttribute(field, kAXSelectedTextRangeAttribute) != nil
-      let webContainer = role == "AXWebArea" || role == "AXGroup"
-      if writableSelection || editableFlag
-        || (writableValue && (isStandardTextRole || (webContainer && hasSelectionRange)))
+    let standardTextRoles = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"]
+    let isStandardTextRole = standardTextRoles.contains(role)
+    let writableSelection = axIsSettable(field, kAXSelectedTextAttribute)
+    let writableValue = axIsSettable(field, kAXValueAttribute)
+    let editableFlag = (axAttribute(field, "AXEditable") as? Bool) == true
+    let hasSelectionRange = axAttribute(field, kAXSelectedTextRangeAttribute) != nil
+    let webContainer = role == "AXWebArea" || role == "AXGroup"
+
+    if writableSelection || editableFlag
+      || (writableValue && (isStandardTextRole || (webContainer && hasSelectionRange)))
+    {
+      let readableValue = axAttribute(field, kAXValueAttribute) as? String
+      let canVerify = readableValue != nil && hasSelectionRange && isStandardTextRole
+      return FocusSnapshot(
+        field: field,
+        app: pid,
+        bundleID: bundleID,
+        strategy: canVerify ? .axVerified : .blindPaste,
+        window: window
+      )
+    }
+
+    // Terminals and modern custom editors often focus a container around their text surface.
+    if let bundleID,
+      terminalBundleIDs.contains(bundleID) || modernEditorBundleIDs.contains(bundleID)
+        || bundleID.hasPrefix("com.jetbrains.")
+    {
+      let terminalArea = terminalBundleIDs.contains(bundleID) && role == "AXTextArea"
+      if terminalArea || ["AXGroup", "AXScrollArea", "AXLayoutArea"].contains(role),
+        window != nil
       {
-        let readableValue = axAttribute(field, kAXValueAttribute) as? String
-        let canVerify = readableValue != nil && hasSelectionRange
         return FocusSnapshot(
           field: field,
           app: pid,
           bundleID: bundleID,
-          strategy: canVerify ? .axVerified : .blindPaste,
-          initialValueLength: readableValue?.count, window: window
+          strategy: .blindPaste,
+          window: window
         )
       }
-
-      // Some terminals and modern editors focus a container around their input surface.
-      if let bundleID,
-        terminalBundleIDs.contains(bundleID) || modernEditorBundleIDs.contains(bundleID)
-          || bundleID.hasPrefix("com.jetbrains.")
-      {
-        let terminalArea = terminalBundleIDs.contains(bundleID) && role == "AXTextArea"
-        if terminalArea || ["AXGroup", "AXScrollArea", "AXLayoutArea"].contains(role),
-          window != nil
-        {
-          return FocusSnapshot(
-            field: field,
-            app: pid,
-            bundleID: bundleID,
-            strategy: .blindPaste,
-            initialValueLength: nil, window: window
-          )
-        }
-      }
-      return nil
     }
 
     return nil
@@ -149,8 +147,10 @@ struct FocusSnapshot {
     let readable: [AXError] = [.success, .noValue, .attributeUnsupported]
     return readable.contains(subroleStatus) && readable.contains(protectionStatus)
       && !isProtected(
-        role: role, subrole: subrole as? String ?? "",
-        protectedContent: protectedContent as? Bool == true)
+        role: role,
+        subrole: subrole as? String ?? "",
+        protectedContent: protectedContent as? Bool == true
+      )
   }
 
   private static func elementAttribute(_ source: AXUIElement, _ attribute: String) -> AXUIElement? {
@@ -166,9 +166,8 @@ struct FocusSnapshot {
   func matches() -> Bool {
     guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(),
       NSWorkspace.shared.frontmostApplication?.processIdentifier == app
-    else {
-      return false
-    }
+    else { return false }
+
     let root = AXUIElementCreateApplication(app)
     AXUIElementSetMessagingTimeout(root, 0.15)
     guard let focused = Self.elementAttribute(root, kAXFocusedUIElementAttribute),
@@ -202,14 +201,17 @@ struct FocusSnapshot {
       in: NSRange(location: range.location, length: range.length), with: text)
   }
 
-  func verifyInsertion(expected: String?, insertedText: String) -> Bool {
-    // Opaque terminals/editors can accept Cmd+V but cannot acknowledge insertion.
-    // Keep the fallback clipboard and its restorable snapshot in that case.
-    guard strategy == .axVerified, matches(), let field else { return false }
-    guard let current = axAttribute(field, kAXValueAttribute) as? String else {
-      return false
+  /// For `.axVerified` fields, verifies exact AXValue match.
+  /// For `.blindPaste` (Cursor / VS Code / Terminal / Browser), trusts paste as long as focus remained intact.
+  func verifyInsertion(expected: String?) -> Bool {
+    switch strategy {
+    case .blindPaste:
+      return matches()
+    case .axVerified:
+      guard matches(), let field, let current = axAttribute(field, kAXValueAttribute) as? String
+      else { return false }
+      return Self.insertionMatches(current, expected: expected)
     }
-    return Self.insertionMatches(current, expected: expected)
   }
 
   static func insertionMatches(_ current: String, expected: String?) -> Bool {
@@ -254,7 +256,6 @@ final class FocusWatch {
               name as String == kAXFocusedWindowChangedNotification
               ? watch.snapshot.window : watch.snapshot.field
             if let previous, CFEqual(previous, element) { return }
-            // Some applications post on the application object instead of the new element.
             if axAttribute(element, kAXRoleAttribute) as? String == kAXApplicationRole,
               watch.snapshot.matches()
             {
@@ -264,6 +265,7 @@ final class FocusWatch {
           }
         }, &observer) == .success, let observer
     else { return nil }
+
     let app = AXUIElementCreateApplication(snapshot.app)
     for notification in [
       kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,

@@ -1,5 +1,6 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreAudio
+import os
 
 struct AudioInputDevice: Identifiable, Hashable, Sendable {
   let id: String  // CoreAudio Device UID
@@ -60,9 +61,22 @@ enum AudioDeviceManager {
     }
   }
 
-  static func deviceID(forUID uid: String?) -> AudioDeviceID? {
-    guard let uid, !uid.isEmpty else { return nil }
-    return inputDevices().first(where: { $0.id == uid })?.deviceID
+  /// Resolves a configured `audio.input_device` string by either CoreAudio UID or case-insensitive name.
+  static func deviceID(matching query: String?) -> AudioDeviceID? {
+    guard let raw = query?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !raw.isEmpty,
+      raw.caseInsensitiveCompare("default") != .orderedSame
+    else { return nil }
+    let devices = inputDevices()
+    if let exactUID = devices.first(where: { $0.id == raw }) {
+      return exactUID.deviceID
+    }
+    if let exactName = devices.first(where: {
+      $0.name.localizedCaseInsensitiveCompare(raw) == .orderedSame
+    }) {
+      return exactName.deviceID
+    }
+    return devices.first(where: { $0.name.localizedCaseInsensitiveContains(raw) })?.deviceID
   }
 
   private static func hasInputStreams(_ deviceID: AudioDeviceID) -> Bool {
@@ -78,9 +92,7 @@ enum AudioDeviceManager {
 
   private static func stringProperty(
     _ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector
-  )
-    -> String?
-  {
+  ) -> String? {
     var address = AudioObjectPropertyAddress(
       mSelector: selector,
       mScope: kAudioObjectPropertyScopeGlobal,
@@ -91,6 +103,20 @@ enum AudioDeviceManager {
     let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &cfString)
     guard status == noErr, let str = cfString?.takeRetainedValue() else { return nil }
     return str as String
+  }
+}
+
+/// One-shot Sendable carrier used synchronously inside `AVAudioConverter.convert`'s input block.
+private final class OneShotBufferSupply: @unchecked Sendable {
+  private var buffer: AVAudioPCMBuffer?
+
+  init(_ buffer: AVAudioPCMBuffer) {
+    self.buffer = buffer
+  }
+
+  func take() -> AVAudioPCMBuffer? {
+    defer { buffer = nil }
+    return buffer
   }
 }
 
@@ -108,16 +134,16 @@ final class AudioCapture: @unchecked Sendable {
     return tapFormat == engine.inputNode.outputFormat(forBus: 0)
   }
 
-  /// Starts capturing microphone audio, resampling to 16kHz Int16 mono PCM and emitting 7 organic voice energy bands.
+  /// Captures microphone audio, dynamically resamples to mono Int16 PCM (16kHz / 24kHz),
+  /// and computes lightweight RMS energy without per-frame array allocations.
   func start(
-    sampleRate: Double = GeminiClient.sampleRate,
-    deviceUID: String? = nil,
-    emitPCM: Bool = true,
-    onFrame: @escaping @Sendable (Data, Double, [Double]) -> Void
+    sampleRate: Double,
+    deviceQuery: String? = nil,
+    onFrame: @escaping @Sendable (Data, Double) -> Void
   ) throws {
     guard !tapped else { throw MurmurError("麦克风正在采集") }
     let inputNode = engine.inputNode
-    if let deviceID = AudioDeviceManager.deviceID(forUID: deviceUID) {
+    if let deviceID = AudioDeviceManager.deviceID(matching: deviceQuery) {
       guard let audioUnit = inputNode.audioUnit else { throw MurmurError("无法切换到所选麦克风") }
       var targetID = deviceID
       let status = AudioUnitSetProperty(
@@ -128,7 +154,7 @@ final class AudioCapture: @unchecked Sendable {
         &targetID,
         UInt32(MemoryLayout<AudioDeviceID>.size)
       )
-      if status != noErr, AudioDeviceManager.deviceID(forUID: deviceUID) != nil {
+      if status != noErr, AudioDeviceManager.deviceID(matching: deviceQuery) != nil {
         throw MurmurError("无法切换到所选麦克风")
       }
       if status == noErr { assignedDevice = deviceID }
@@ -139,25 +165,16 @@ final class AudioCapture: @unchecked Sendable {
       throw MurmurError("麦克风不可用")
     }
 
-    let outputFormat: AVAudioFormat?
-    let converter: AVAudioConverter?
-    if emitPCM {
-      guard
-        let out = AVAudioFormat(
-          commonFormat: .pcmFormatInt16,
-          sampleRate: sampleRate,
-          channels: 1,
-          interleaved: false
-        ),
-        let conv = AVAudioConverter(from: inputFormat, to: out)
-      else {
-        throw MurmurError("音频重采样初始化失败")
-      }
-      outputFormat = out
-      converter = conv
-    } else {
-      outputFormat = nil
-      converter = nil
+    guard
+      let outputFormat = AVAudioFormat(
+        commonFormat: .pcmFormatInt16,
+        sampleRate: sampleRate,
+        channels: 1,
+        interleaved: false
+      ),
+      let converter = AVAudioConverter(from: inputFormat, to: outputFormat)
+    else {
+      throw MurmurError("音频重采样初始化失败")
     }
 
     let bufferSize = AVAudioFrameCount(max(512, inputFormat.sampleRate * 0.04))
@@ -165,30 +182,28 @@ final class AudioCapture: @unchecked Sendable {
     inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: inputFormat) { buffer, _ in
       callbacks.enter()
       defer { callbacks.leave() }
-      let bands = Self.extractBands(from: buffer)
-      let overallRMS = Self.extractFloatRMS(from: buffer)
 
-      if emitPCM, let outputFormat, let converter {
-        let capacity =
-          AVAudioFrameCount(ceil(Double(buffer.frameLength) * sampleRate / inputFormat.sampleRate))
-          + 1
-        guard let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity)
-        else { return }
-        var supplied = false
-        var error: NSError?
-        converter.convert(to: converted, error: &error) { _, status in
-          status.pointee = supplied ? .noDataNow : .haveData
-          defer { supplied = true }
-          return supplied ? nil : buffer
+      let rms = Self.extractFloatRMS(from: buffer)
+      let capacity =
+        AVAudioFrameCount(ceil(Double(buffer.frameLength) * sampleRate / inputFormat.sampleRate))
+        + 1
+      guard let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity)
+      else { return }
+
+      let supply = OneShotBufferSupply(buffer)
+      var error: NSError?
+      converter.convert(to: converted, error: &error) { _, status in
+        if let next = supply.take() {
+          status.pointee = .haveData
+          return next
         }
-        guard error == nil, let pcm = converted.int16ChannelData?[0], converted.frameLength > 0
-        else { return }
-        let count = Int(converted.frameLength)
-        let data = Data(bytes: pcm, count: count * 2)
-        onFrame(data, overallRMS, bands)
-      } else {
-        onFrame(Data(), overallRMS, bands)
+        status.pointee = .noDataNow
+        return nil
       }
+      guard error == nil, let pcm = converted.int16ChannelData?[0], converted.frameLength > 0
+      else { return }
+      let data = Data(bytes: pcm, count: Int(converted.frameLength) * 2)
+      onFrame(data, rms)
     }
 
     tapped = true
@@ -205,8 +220,6 @@ final class AudioCapture: @unchecked Sendable {
     engine.stop()
     if tapped {
       engine.inputNode.removeTap(onBus: 0)
-      // finish() enqueues audioStreamEnd on main after stop returns. Flush taps which
-      // are still converting their final buffer before that marker can be enqueued.
       callbacks.wait()
       tapped = false
     }
@@ -223,37 +236,5 @@ final class AudioCapture: @unchecked Sendable {
       sum += s * s
     }
     return sqrt(sum / Double(count))
-  }
-
-  /// Extracts 7 organic voice energy envelopes across sub-slices + spectral tilt so the liquid wave feels alive.
-  private static func extractBands(from buffer: AVAudioPCMBuffer) -> [Double] {
-    guard let channel = buffer.floatChannelData?[0], buffer.frameLength >= 7 else {
-      return Array(repeating: 0, count: 7)
-    }
-    let count = Int(buffer.frameLength)
-    let slice = max(1, count / 7)
-    var raw = [Double](repeating: 0, count: 7)
-    var zcr = 0
-    for i in 1..<count {
-      if (channel[i] >= 0) != (channel[i - 1] >= 0) { zcr += 1 }
-    }
-    let brightness = min(1.0, Double(zcr) / Double(count) * 7.5)
-
-    for b in 0..<7 {
-      let start = b * slice
-      let end = min(count, start + slice)
-      var energy = 0.0
-      for i in start..<end {
-        let s = Double(channel[i])
-        energy += s * s
-      }
-      let rms = sqrt(energy / Double(max(1, end - start)))
-      // Weight center bands slightly higher and let high-frequency sibilance lift outer bands subtly.
-      let centerWeight = 1.0 - abs(Double(b) - 3.0) * 0.11
-      let brightLift = (b == 1 || b == 5) ? (0.85 + brightness * 0.35) : 1.0
-      let normalized = pow(min(1.0, rms * 10.5), 0.78) * centerWeight * brightLift
-      raw[b] = min(1.0, max(0.0, normalized))
-    }
-    return raw
   }
 }
