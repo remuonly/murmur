@@ -21,7 +21,7 @@ if [[ ! -f script/AppIcon.icns ]]; then
 fi
 
 # Resolve version metadata from VERSION + git history
-version="0.1.12"
+version="0.1.13"
 if [[ -f VERSION ]]; then
   version="$(tr -d '[:space:]' < VERSION)"
 fi
