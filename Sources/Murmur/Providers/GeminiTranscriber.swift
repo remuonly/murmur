@@ -56,13 +56,24 @@ final class GeminiTranscriber: LiveTranscriber {
 
     do {
       let modelResource = model.hasPrefix("models/") ? model : "models/" + model
-      try await sendJSON([
-        "setup": [
-          "model": modelResource,
-          "generationConfig": ["responseModalities": ["TEXT"]],
-          "inputAudioTranscription": ["mode": "VERBATIM"],
+      let isTranscribeModel = model.localizedCaseInsensitiveContains("transcribe")
+      var generationConfig: JSONObject = ["responseModalities": ["TEXT"]]
+      if !isTranscribeModel {
+        // Non-transcribe Gemini Live models generate conversational replies into the session
+        // context on every turn; cap output tokens to suppress multi-turn dialogue bloat.
+        generationConfig["maxOutputTokens"] = 1
+      }
+      var setup: JSONObject = [
+        "model": modelResource,
+        "generationConfig": generationConfig,
+        "inputAudioTranscription": ["mode": "VERBATIM"],
+      ]
+      if !isTranscribeModel {
+        setup["systemInstruction"] = [
+          "parts": [["text": "Transcribe only. Never reply or converse."]]
         ]
-      ])
+      }
+      try await sendJSON(["setup": setup])
 
       while !closed {
         let message = try await task.receive()
@@ -84,7 +95,7 @@ final class GeminiTranscriber: LiveTranscriber {
           pump()
         }
         if let body = obj["serverContent"] as? JSONObject {
-          // Only collect confirmed verbatim inputTranscription; ignore interim chunks completely.
+          // Only collect confirmed verbatim inputTranscription; ignore interim & modelTurn completely.
           if let final = body["inputTranscription"] as? JSONObject,
             let text = final["text"] as? String,
             !text.isEmpty
@@ -92,7 +103,12 @@ final class GeminiTranscriber: LiveTranscriber {
             accumulated += text
             onEvent(.transcript(accumulated))
           }
-          if body["turnComplete"] as? Bool == true && endSent {
+          // `gemini-3.5-transcribe-live` signals end-of-segment via `generationComplete: true`
+          // rather than `turnComplete: true`; honor both once `audioStreamEnd` has been flushed.
+          let turnDone =
+            (body["turnComplete"] as? Bool == true)
+            || (body["generationComplete"] as? Bool == true)
+          if turnDone && endSent {
             onEvent(.completed)
           }
         }

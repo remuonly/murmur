@@ -36,7 +36,6 @@ enum TranscriberProvider: String, Codable, CaseIterable, Sendable {
 enum DeliveryDestination: String, Codable, Sendable {
   case cursor = "已输入"
   case clipboard = "已拷贝"
-  case saved = "已留存"
 }
 
 enum NoticeSignal: Equatable, Sendable {
@@ -73,6 +72,7 @@ enum DictationPhase: Equatable, Sendable {
   case listening
   case finalizing
   case delivering
+  case awaitingCopy
   case feedback(DeliveryDestination)
   case empty
   case notice(NoticeSignal)
@@ -83,24 +83,12 @@ enum DictationPhase: Equatable, Sendable {
     default: false
     }
   }
-}
 
-struct LastTranscript: Codable, Equatable, Sendable {
-  let date: Date
-  let text: String
-  let destination: DeliveryDestination
-  let provider: TranscriberProvider
-
-  init(
-    date: Date = Date(),
-    text: String,
-    destination: DeliveryDestination,
-    provider: TranscriberProvider
-  ) {
-    self.date = date
-    self.text = text
-    self.destination = destination
-    self.provider = provider
+  var isCancellableWithEsc: Bool {
+    switch self {
+    case .listening, .finalizing, .awaitingCopy: true
+    default: false
+    }
   }
 }
 

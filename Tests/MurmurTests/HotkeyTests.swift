@@ -72,7 +72,7 @@ struct HotkeyTests {
         engine.handleKeyEvent(event(.keyDown, code: key, fn: true, time: 1.05))
         engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.15))
         #expect(engine.phase == .idle)
-        #expect(engine.lastTranscript == nil)
+        #expect(engine.pendingCopyText.isEmpty)
       }
     }
   }
@@ -98,16 +98,50 @@ struct HotkeyTests {
     }
   }
 
-  @Test("Esc cancels active session cleanly")
-  func escCancelsWithoutLeavingTrace() {
+  @Test("Esc cancels active session and persistent awaitingCopy cleanly")
+  func escCancelsActiveAndAwaitingCopyWithoutTrace() {
     DeliveryTests.withIsolatedEngine { engine in
       engine.phase = .listening
       engine.transcript = "不应留下的内容"
       engine.handleKeyEvent(event(.keyDown, code: HotkeyMonitor.escKeyCode, fn: false, time: 1.0))
       #expect(engine.phase == .idle)
       #expect(engine.transcript.isEmpty)
-      #expect(engine.lastTranscript == nil)
+      #expect(engine.pendingCopyText.isEmpty)
       #expect(engine.clipboard.board.string(forType: .string) == nil)
+
+      // Esc also dismisses persistent awaitingCopy without touching clipboard.
+      engine.clipboard.board.setString("保留原剪贴板", forType: .string)
+      engine.enterAwaitingCopy("待复制文本")
+      #expect(engine.phase == .awaitingCopy)
+      #expect(engine.phase.isCancellableWithEsc)
+
+      engine.handleKeyEvent(event(.keyDown, code: HotkeyMonitor.escKeyCode, fn: false, time: 2.0))
+      #expect(engine.phase == .idle)
+      #expect(engine.pendingCopyText.isEmpty)
+      #expect(engine.clipboard.board.string(forType: .string) == "保留原剪贴板")
+    }
+  }
+
+  @Test("Pressing Fn during awaitingCopy discards pending text and starts a fresh session")
+  func fnDuringAwaitingCopyOverridesPendingCopy() {
+    let emptyKeyConfig = MurmurConfig(
+      provider: .gemini,
+      gemini: ProviderSettings(apiKey: "", model: "", baseURL: ""),
+      openai: ProviderSettings(apiKey: "", model: "", baseURL: ""),
+      audio: AudioSettings(inputDevice: "default", soundEffects: false),
+      launchAtLogin: false
+    )
+    DeliveryTests.withIsolatedEngine(config: emptyKeyConfig) { engine in
+      engine.clipboard.board.setString("原剪贴板", forType: .string)
+      engine.enterAwaitingCopy("旧的待复制文本")
+      #expect(engine.phase == .awaitingCopy)
+      #expect(engine.pendingCopyText == "旧的待复制文本")
+
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 1.0))
+      #expect(engine.pendingCopyText.isEmpty)
+      #expect(engine.phase == .notice(.missingKey(.gemini)))
+      #expect(engine.clipboard.board.string(forType: .string) == "原剪贴板")
+      engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.1))
     }
   }
 

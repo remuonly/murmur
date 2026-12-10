@@ -74,20 +74,23 @@ private final class LoopbackWebSocketPeer: @unchecked Sendable {
 struct StreamingTests {
   // MARK: - Google Gemini Live
 
-  @Test("Gemini VERBATIM setup, 16kHz PCM stream, and instant turnComplete delivery")
+  @Test("Gemini VERBATIM setup, 16kHz PCM stream, and instant generationComplete delivery")
   func geminiVerbatimStream() async throws {
     let peer = try LoopbackWebSocketPeer { obj in
       if let setup = obj["setup"] as? JSONObject {
         #expect(setup["model"] as? String == "models/gemini-3.5-transcribe-live")
         #expect(
           (setup["inputAudioTranscription"] as? JSONObject)?["mode"] as? String == "VERBATIM")
+        // Dedicated transcribe-live model must NOT receive unsupported systemInstruction/maxOutputTokens.
+        #expect(setup["systemInstruction"] == nil)
+        #expect((setup["generationConfig"] as? JSONObject)?["maxOutputTokens"] == nil)
         return [["setupComplete": [:]]]
       }
       let input = obj["realtimeInput"] as? JSONObject
       if input?["audioStreamEnd"] as? Bool == true {
         return [
           ["serverContent": ["inputTranscription": ["text": "百分之五十"]]],
-          ["serverContent": ["turnComplete": true]],
+          ["serverContent": ["generationComplete": true]],
         ]
       }
       #expect((input?["audio"] as? JSONObject)?["mimeType"] as? String == "audio/pcm;rate=16000")
@@ -126,9 +129,15 @@ struct StreamingTests {
     for _ in 0..<60 where engine.phase == .finalizing {
       try await Task.sleep(for: .milliseconds(25))
     }
+    // No editable focus: holds persistently in awaitingCopy without touching clipboard until clicked.
+    #expect(engine.phase == .awaitingCopy)
+    #expect(engine.pendingCopyText == "嗯，我改一下，百分之五十")
+    #expect(board.string(forType: .string) == nil)
+    #expect(defaults.object(forKey: "lastTranscript") == nil)
+
+    engine.confirmPendingCopy()
     #expect(board.string(forType: .string) == "嗯，我改一下，百分之五十")
-    #expect(engine.lastTranscript?.text == "嗯，我改一下，百分之五十")
-    #expect(engine.lastTranscript?.provider == .gemini)
+    #expect(engine.phase == .feedback(.clipboard))
     client.close()
     await runTask.value
   }
@@ -192,6 +201,98 @@ struct StreamingTests {
     client.appendAudio(Data([3, 4]))
     #expect(client.closed)
     #expect(events.count == 1)
+  }
+
+  @Test("Non-transcribe Gemini Live models suppress conversational replies in setup")
+  func geminiGeneralModelSuppressesReplies() async throws {
+    let peer = try LoopbackWebSocketPeer { obj in
+      if let setup = obj["setup"] as? JSONObject {
+        #expect(setup["model"] as? String == "models/gemini-2.5-flash-live")
+        #expect((setup["generationConfig"] as? JSONObject)?["maxOutputTokens"] as? Int == 1)
+        #expect(setup["systemInstruction"] != nil)
+        return [["setupComplete": [:]]]
+      }
+      if (obj["realtimeInput"] as? JSONObject)?["audioStreamEnd"] as? Bool == true {
+        return [
+          ["serverContent": ["inputTranscription": ["text": "无回复转写"]]],
+          ["serverContent": ["turnComplete": true]],
+        ]
+      }
+      return []
+    }
+    let url = try await peer.start()
+    defer { peer.stop() }
+
+    let client = GeminiTranscriber(model: "gemini-2.5-flash-live") { _ in
+      URLSession.shared.webSocketTask(with: url)
+    }
+    defer { client.close() }
+    var latest = ""
+    var completed = false
+    client.onEvent = { event in
+      switch event {
+      case .transcript(let text): latest = text
+      case .completed: completed = true
+      default: break
+      }
+    }
+    client.appendAudio(Data([1, 2]))
+    client.finish()
+    let task = Task { await client.run(key: "test") }
+    for _ in 0..<80 where !completed {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(completed)
+    #expect(latest == "无回复转写")
+    client.close()
+    await task.value
+  }
+
+  @Test("Gemini finalizing resume and long hands-free silence rotate to fresh zero-history sockets")
+  func geminiContextIsolationOnResumeAndHandsFreeRotation() {
+    DeliveryTests.withIsolatedEngine { engine in
+      // 1. Resuming during `.finalizing` for Gemini tears down the old socket & preserves prefix locally
+      let first = GeminiTranscriber()
+      engine.attach(first)
+      engine.phase = .finalizing
+      engine.transcript = "第一段已确认"
+
+      let reused = engine.prepareTranscript(resume: true)
+      #expect(reused == nil)
+      #expect(first.closed)
+      #expect(engine.prefix == "第一段已确认")
+      #expect(engine.transcript == "第一段已确认")
+
+      // 2. Long hands-free Gemini session rotates cleanly at a silence boundary
+      let longSession = GeminiTranscriber()
+      engine.attach(longSession)
+      engine.phase = .listening
+      engine.handsFree = true
+      let t0 = Date(timeIntervalSince1970: 1_000)
+      engine.sessionStartedAt = t0
+      engine.transcript = "第一分钟内容"
+      engine.lastVoice = t0.addingTimeInterval(55.5)
+      engine.lastConfirmation = t0.addingTimeInterval(54.0)
+
+      // Mid-speech (< 1.6s silence & unconfirmed tail): must NOT rotate yet
+      #expect(
+        engine.rotateGeminiSessionIfNeeded(now: t0.addingTimeInterval(56.0)) { GeminiTranscriber() }
+          == false)
+      #expect(!longSession.closed)
+
+      // Natural silence gap >= 1.6s after >= 55s: rotates to fresh socket and saves prefix
+      var createdFresh: GeminiTranscriber?
+      let rotated = engine.rotateGeminiSessionIfNeeded(now: t0.addingTimeInterval(58.0)) {
+        let next = GeminiTranscriber()
+        createdFresh = next
+        return next
+      }
+      #expect(rotated == true)
+      #expect(longSession.closed)
+      #expect(engine.session === createdFresh)
+      #expect(engine.prefix == "第一分钟内容")
+      #expect(engine.sessionStartedAt == t0.addingTimeInterval(58.0))
+    }
   }
 
   // MARK: - OpenAI Realtime Transcription
@@ -274,8 +375,13 @@ struct StreamingTests {
     for _ in 0..<60 where engine.phase == .finalizing {
       try await Task.sleep(for: .milliseconds(25))
     }
+    #expect(engine.phase == .awaitingCopy)
+    #expect(engine.pendingCopyText == "嗯，先别动生产环境")
+    #expect(board.string(forType: .string) == nil)
+
+    engine.confirmPendingCopy()
     #expect(board.string(forType: .string) == "嗯，先别动生产环境")
-    #expect(engine.lastTranscript?.provider == .openai)
+    #expect(engine.phase == .feedback(.clipboard))
     client.close()
     await runTask.value
   }

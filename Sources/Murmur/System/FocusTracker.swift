@@ -101,7 +101,12 @@ struct FocusSnapshot {
       || (writableValue && (isStandardTextRole || (webContainer && hasSelectionRange)))
     {
       let readableValue = axAttribute(field, kAXValueAttribute) as? String
-      let canVerify = readableValue != nil && hasSelectionRange && isStandardTextRole
+      let isBlindEditor = shouldUseBlindPaste(
+        hasDOMAttributes: hasDOMAttributes(field),
+        hasWebAreaAncestor: hasWebAreaAncestor(field),
+        bundleID: bundleID
+      )
+      let canVerify = readableValue != nil && hasSelectionRange && isStandardTextRole && !isBlindEditor
       return FocusSnapshot(
         field: field,
         app: pid,
@@ -131,6 +136,43 @@ struct FocusSnapshot {
     }
 
     return nil
+  }
+
+  static func shouldUseBlindPaste(
+    hasDOMAttributes: Bool,
+    hasWebAreaAncestor: Bool,
+    bundleID: String?
+  ) -> Bool {
+    if hasDOMAttributes || hasWebAreaAncestor {
+      return true
+    }
+    if let bundleID {
+      if terminalBundleIDs.contains(bundleID)
+        || modernEditorBundleIDs.contains(bundleID)
+        || bundleID.hasPrefix("com.jetbrains.")
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  private static func hasDOMAttributes(_ field: AXUIElement) -> Bool {
+    axAttribute(field, "AXDOMClassList") != nil || axAttribute(field, "AXDOMIdentifier") != nil
+  }
+
+  private static func hasWebAreaAncestor(_ field: AXUIElement) -> Bool {
+    var cursor: AXUIElement? = field
+    for _ in 0..<8 {
+      guard let parent = cursor.flatMap({ elementAttribute($0, kAXParentAttribute) }) else {
+        return false
+      }
+      if (axAttribute(parent, kAXRoleAttribute) as? String) == "AXWebArea" {
+        return true
+      }
+      cursor = parent
+    }
+    return false
   }
 
   static func isProtected(role: String, subrole: String, protectedContent: Bool) -> Bool {
@@ -183,6 +225,21 @@ struct FocusSnapshot {
     return CFEqual(field, currentField)
   }
 
+  func matchesAppAndWindow() -> Bool {
+    guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(),
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == app
+    else { return false }
+    let root = AXUIElementCreateApplication(app)
+    AXUIElementSetMessagingTimeout(root, 0.15)
+    let currentWindow = Self.elementAttribute(root, kAXFocusedWindowAttribute)
+    return window == currentWindow
+  }
+
+  func currentAXValue() -> String? {
+    guard strategy == .axVerified, let field else { return nil }
+    return axAttribute(field, kAXValueAttribute) as? String
+  }
+
   func expectedValue(afterInserting text: String) -> String? {
     guard strategy == .axVerified, matches(), let field,
       let original = axAttribute(field, kAXValueAttribute) as? String,
@@ -201,23 +258,45 @@ struct FocusSnapshot {
       in: NSRange(location: range.location, length: range.length), with: text)
   }
 
-  /// For `.axVerified` fields, verifies exact AXValue match.
-  /// For `.blindPaste` (Cursor / VS Code / Terminal / Browser), trusts paste as long as focus remained intact.
-  func verifyInsertion(expected: String?) -> Bool {
+  /// For `.axVerified` fields, verifies AXValue update (with placeholder/newline resilience).
+  /// For `.blindPaste` (Electron / Web / ProseMirror / Cursor / Terminal), trusts paste as long
+  /// as focus remained in the same target app/window without Secure Input.
+  func verifyInsertion(
+    expected: String?,
+    previous: String? = nil,
+    inserted: String? = nil
+  ) -> Bool {
     switch strategy {
     case .blindPaste:
-      return matches()
+      return matches() || matchesAppAndWindow()
     case .axVerified:
       guard matches(), let field, let current = axAttribute(field, kAXValueAttribute) as? String
       else { return false }
-      return Self.insertionMatches(current, expected: expected)
+      return Self.insertionMatches(
+        current, expected: expected, previous: previous, inserted: inserted)
     }
   }
 
-  static func insertionMatches(_ current: String, expected: String?) -> Bool {
+  static func insertionMatches(
+    _ current: String,
+    expected: String?,
+    previous: String? = nil,
+    inserted: String? = nil
+  ) -> Bool {
     guard let expected else { return false }
-    return current.replacingOccurrences(of: "\r\n", with: "\n")
-      == expected.replacingOccurrences(of: "\r\n", with: "\n")
+    let normCurrent = current.replacingOccurrences(of: "\r\n", with: "\n")
+    let normExpected = expected.replacingOccurrences(of: "\r\n", with: "\n")
+    if normCurrent == normExpected {
+      return true
+    }
+    if let previous, let inserted, !inserted.isEmpty {
+      let normPrevious = previous.replacingOccurrences(of: "\r\n", with: "\n")
+      let normInserted = inserted.replacingOccurrences(of: "\r\n", with: "\n")
+      if normCurrent != normPrevious && normCurrent.contains(normInserted) {
+        return true
+      }
+    }
+    return false
   }
 
   func paste() -> Bool {

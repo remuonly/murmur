@@ -76,23 +76,19 @@ final class MurmurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(statusItem)
 
     // System permission shortcuts — only surfaced when action is genuinely required
-    var hasAttention = false
     if !engine.accessibilityTrusted {
-      hasAttention = true
       let item = NSMenuItem(
         title: "授予辅助功能权限…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
       item.target = self
       menu.addItem(item)
     }
     if !engine.micAuthorized {
-      hasAttention = true
       let item = NSMenuItem(
         title: "授予麦克风权限…", action: #selector(requestOrOpenMicrophone), keyEquivalent: "")
       item.target = self
       menu.addItem(item)
     }
     if !engine.globeSetting.isClean {
-      hasAttention = true
       let item = NSMenuItem(
         title: "建议将「地球键」设为不执行操作…",
         action: #selector(openKeyboardSettings),
@@ -102,34 +98,7 @@ final class MurmurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       menu.addItem(item)
     }
 
-    if hasAttention {
-      menu.addItem(.separator())
-    } else {
-      menu.addItem(.separator())
-    }
-
-    // Last transcript fallback safety net
-    if let last = engine.lastTranscript {
-      let preview = Self.truncatedPreview(last.text, maxLength: 26)
-      let copyItem = NSMenuItem(
-        title: "拷贝上次听写：「\(preview)」",
-        action: #selector(copyLastTranscript),
-        keyEquivalent: ""
-      )
-      copyItem.target = self
-      menu.addItem(copyItem)
-
-      if engine.clipboard.restorable {
-        let restoreItem = NSMenuItem(
-          title: "恢复粘贴前剪贴板",
-          action: #selector(restorePreviousClipboard),
-          keyEquivalent: ""
-        )
-        restoreItem.target = self
-        menu.addItem(restoreItem)
-      }
-      menu.addItem(.separator())
-    }
+    menu.addItem(.separator())
 
     // External config.json & log shortcuts (changes hot-reload automatically; no manual reload button)
     let openConfig = NSMenuItem(
@@ -209,15 +178,6 @@ final class MurmurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     engine.resetCapsulePosition()
   }
 
-  @objc private func copyLastTranscript() {
-    guard let text = engine.lastTranscript?.text else { return }
-    _ = engine.clipboard.write(text)
-  }
-
-  @objc private func restorePreviousClipboard() {
-    engine.clipboard.restore()
-  }
-
   @objc private func openAccessibilitySettings() {
     let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(options)
@@ -251,11 +211,5 @@ final class MurmurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
       NSWorkspace.shared.open(url)
     }
-  }
-
-  private static func truncatedPreview(_ text: String, maxLength: Int) -> String {
-    let singleLine = text.replacingOccurrences(of: "\n", with: " ")
-    guard singleLine.count > maxLength else { return singleLine }
-    return String(singleLine.prefix(maxLength)) + "…"
   }
 }

@@ -18,9 +18,11 @@ final class DictationEngine {
   var clipboardRoute: Bool = false { didSet { if oldValue != clipboardRoute { notifyState() } } }
   var level: Double = 0
 
-  /// Accumulated verbatim transcript kept purely in memory (never displayed in the floating HUD).
+  /// Accumulated verbatim transcript kept purely in memory (never displayed in the floating HUD
+  /// and never persisted to disk).
   var transcript: String = ""
-  var lastTranscript: LastTranscript? { didSet { notifyState() } }
+  /// Transient transcript held strictly while `.awaitingCopy` is on screen; cleared on copy/cancel/Fn.
+  var pendingCopyText: String = ""
   var lastError: String? { didSet { if oldValue != lastError { notifyState() } } }
 
   // MARK: - System Readiness
@@ -50,13 +52,18 @@ final class DictationEngine {
   var pressedAt: TimeInterval?
   var stopOnRelease = false
   private var resumedClosingCount: Int?
-  private var activeProvider: TranscriberProvider?
   var expires = Date()
+  var sessionStartedAt = Date.distantPast
   var lastVoice = Date.distantPast
   var lastConfirmation = Date.distantPast
   private var lastSystemStateRefresh = Date.distantPast
   private var maintenanceTimer: Timer?
   private var settleWorkItem: DispatchWorkItem?
+
+  /// Long hands-free Gemini Live sessions rotate to a fresh zero-history WebSocket at natural
+  /// silence boundaries so server-side session context never grows unbounded.
+  static let geminiHandsFreeRotationInterval: TimeInterval = 55.0
+  static let geminiRotationSilenceWindow: TimeInterval = 1.6
   private var observers: [NSObjectProtocol] = []
   private var installed = false
   private var lastSyncedLaunchAtLogin: Bool?
@@ -91,6 +98,8 @@ final class DictationEngine {
     switch phase {
     case .listening:
       return handsFree ? "waveform.circle.fill" : "waveform.badge.mic"
+    case .awaitingCopy:
+      return "doc.on.clipboard"
     case .finalizing, .delivering, .empty:
       return "waveform"
     case .notice:
@@ -116,12 +125,8 @@ final class DictationEngine {
     self.defaults = defaults
     self.clipboard = clipboard
 
-    if let data = defaults.data(forKey: "lastTranscript"),
-      let saved = try? JSONDecoder().decode(LastTranscript.self, from: data),
-      saved.date > Date().addingTimeInterval(-86_400)
-    {
-      self.lastTranscript = saved
-    }
+    // Ensure no legacy silent transcript cache remains persisted in UserDefaults.
+    defaults.removeObject(forKey: "lastTranscript")
 
     configStore.onReload = { [weak self] in
       guard let self else { return }
@@ -160,7 +165,7 @@ final class DictationEngine {
       guard let self else { return false }
       let consumes =
         event.type == .keyDown && event.keyCode == HotkeyMonitor.escKeyCode
-        && self.phase.isActiveSession
+        && self.phase.isCancellableWithEsc
       self.handleKeyEvent(event)
       return consumes
     }
@@ -213,7 +218,7 @@ final class DictationEngine {
         guard let self else { return }
         self.checkFocus()
         self.finishIfExpired()
-        self.pruneLastTranscript()
+        self.rotateGeminiSessionIfNeeded()
         let needsPoll =
           !self.hotkey.isInstalled || !self.accessibilityTrusted || !self.micAuthorized
           || !self.globeSetting.isClean
@@ -252,6 +257,48 @@ final class DictationEngine {
     if phase == .listening && handsFree && now >= expires { finish() }
   }
 
+  /// Rotates a long-running hands-free Gemini Live WebSocket during a natural silence gap so
+  /// server-side context stays bounded while preserving confirmed text locally in `prefix`.
+  @discardableResult
+  func rotateGeminiSessionIfNeeded(
+    now: Date = Date(),
+    makeClient: (() -> any LiveTranscriber)? = nil
+  ) -> Bool {
+    guard phase == .listening, handsFree,
+      let current = session, current.provider == .gemini, !current.ending, !current.closed
+    else { return false }
+    guard now.timeIntervalSince(sessionStartedAt) >= Self.geminiHandsFreeRotationInterval else {
+      return false
+    }
+    let hasConfirmedTail = !transcript.isEmpty && lastConfirmation >= lastVoice
+    let silentEnough =
+      lastVoice == .distantPast
+      || now.timeIntervalSince(lastVoice) >= Self.geminiRotationSilenceWindow
+    guard hasConfirmedTail || silentEnough else { return false }
+
+    let resolvedKey = configStore.apiKey(for: .gemini)
+    guard makeClient != nil || !resolvedKey.isEmpty else { return false }
+
+    current.close()
+    prefix = transcript
+    let fresh =
+      makeClient?()
+      ?? TranscriberFactory.make(
+        provider: .gemini,
+        model: configStore.model(for: .gemini),
+        endpoint: configStore.endpoint(for: .gemini)
+      )
+    attach(fresh)
+    sessionStartedAt = now
+    if makeClient == nil {
+      Task { @MainActor [weak self, weak fresh] in
+        guard let self, let fresh, self.session === fresh else { return }
+        await fresh.run(key: resolvedKey)
+      }
+    }
+    return true
+  }
+
   func audioConfigurationChanged(_ engine: AVAudioEngine) {
     if let capture, capture.engine === engine, phase == .listening,
       !capture.routeIsIntact(devices: AudioDeviceManager.inputDevices())
@@ -283,7 +330,7 @@ final class DictationEngine {
     if event.type == .systemDefined && event.subtype.rawValue != 8 { return }
 
     if event.type == .keyDown && event.keyCode == HotkeyMonitor.escKeyCode
-      && phase.isActiveSession
+      && phase.isCancellableWithEsc
     {
       SoundEffects.shared.play(.cancel, enabled: soundEnabled)
       cancel()
@@ -307,6 +354,7 @@ final class DictationEngine {
       if case .notice = phase { cancel() }
       if case .feedback = phase { cancel() }
       if phase == .empty { cancel() }
+      if phase == .awaitingCopy { cancel() }
       pressedAt = event.timestamp
       resumedClosingCount = phase == .finalizing ? closingCount : nil
       stopOnRelease = (phase == .listening && handsFree)
@@ -328,7 +376,11 @@ final class DictationEngine {
 
   // MARK: - Session Lifecycle (Route 1: Pure WebSocket Streaming, Zero Live Text UI)
   func prepareTranscript(resume: Bool) -> (any LiveTranscriber)? {
-    if resume, phase == .finalizing, let live = session {
+    // OpenAI Realtime `intent=transcription` sessions are stateless per commit so resuming the
+    // warm socket stays clean. Gemini Live accumulates turn history inside a WebSocket session,
+    // so resuming during `.finalizing` always tears down the previous socket and starts a fresh
+    // zero-history WebSocket while preserving already-confirmed text locally in `prefix`.
+    if resume, phase == .finalizing, let live = session, live.provider != .gemini {
       generation += 1
       settleWorkItem?.cancel()
       settleWorkItem = nil
@@ -336,6 +388,7 @@ final class DictationEngine {
       return live
     }
     teardown()
+    pendingCopyText = ""
     prefix = resume ? transcript : ""
     transcript = prefix
     lastVoice = .distantPast
@@ -382,19 +435,24 @@ final class DictationEngine {
         model: configStore.model(for: chosenProvider),
         endpoint: configStore.endpoint(for: chosenProvider)
       )
-    if live == nil { attach(client) }
+    if live == nil {
+      attach(client)
+      sessionStartedAt = Date()
+    }
 
     let audio = AudioCapture()
     capture = audio
 
     do {
       try audio.start(sampleRate: client.sampleRate, deviceQuery: configStore.inputDeviceQuery) {
-        [weak self, weak client] data, rms in
+        [weak self, weak audio] data, rms in
         let voiceAt = rms > 0.012 ? Date() : nil
         DispatchQueue.main.async {
-          guard let self, let client, self.session === client, !client.ending else { return }
+          guard let self, let audio, self.capture === audio,
+            let active = self.session, !active.ending, !active.closed
+          else { return }
           if let voiceAt { self.lastVoice = voiceAt }
-          client.appendAudio(data)
+          active.appendAudio(data)
           if self.phase == .listening {
             let scaled = min(1.0, rms * 10.5)
             self.level = self.level * 0.30 + scaled * 0.70
@@ -424,7 +482,6 @@ final class DictationEngine {
 
   func attach(_ client: any LiveTranscriber) {
     session = client
-    activeProvider = client.provider
 
     client.onEndSent = { [weak self, weak client] in
       guard let self, let client, self.session === client, self.phase == .finalizing else { return }
@@ -538,7 +595,7 @@ final class DictationEngine {
     }
   }
 
-  // MARK: - Delivery (Zero-Friction Paste & Clipboard Protection)
+  // MARK: - Delivery (Zero-Friction Paste or Persistent Alchemy Split Manual Copy)
   func deliver() {
     let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else {
@@ -553,27 +610,29 @@ final class DictationEngine {
 
     checkFocus()
 
-    // Respect newer manual Cmd+C made by the user while finalizing.
-    guard closingCount == clipboard.board.changeCount else {
-      complete(.saved)
+    // When there is no active editable focus, focus shifted away, or the user manually copied newer
+    // content during finalizing, never overwrite the clipboard — hold persistently in `.awaitingCopy`
+    // until the user explicitly clicks Copy (or cancels via Esc / left pod × / next Fn).
+    guard let focus, closingCount == clipboard.board.changeCount else {
+      enterAwaitingCopy(text)
+      return
+    }
+
+    let previousValue = focus.currentAXValue()
+    let expected = focus.expectedValue(afterInserting: text)
+    guard focus.strategy == .blindPaste || expected != nil, focus.matches() else {
+      enterAwaitingCopy(text)
       return
     }
 
     guard let pasteGeneration = clipboard.write(text, ifUnchangedSince: closingCount) else {
-      complete(.saved)
+      enterAwaitingCopy(text)
       return
     }
 
-    guard let focus else {
-      complete(.clipboard)
-      return
-    }
-
-    let expected = focus.expectedValue(afterInserting: text)
-    guard focus.strategy == .blindPaste || expected != nil, focus.matches(),
-      clipboard.board.changeCount == pasteGeneration, focus.paste()
-    else {
-      complete(clipboard.board.changeCount == pasteGeneration ? .clipboard : .saved)
+    guard clipboard.board.changeCount == pasteGeneration, focus.paste() else {
+      clipboard.restore(ifOwnedBy: pasteGeneration)
+      enterAwaitingCopy(text)
       return
     }
 
@@ -584,21 +643,60 @@ final class DictationEngine {
     let restoreDelay: TimeInterval = focus.strategy == .axVerified ? 0.16 : 0.20
     DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) { [weak self] in
       guard let self, self.generation == token, self.phase == .delivering else { return }
-      if focus.verifyInsertion(expected: expected) {
+      if focus.verifyInsertion(expected: expected, previous: previousValue, inserted: text) {
         self.clipboard.restore(ifOwnedBy: pasteGeneration)
         self.complete(.cursor)
       } else {
-        let dest: DeliveryDestination =
-          self.clipboard.board.changeCount == pasteGeneration ? .clipboard : .saved
-        self.complete(dest)
+        self.clipboard.restore(ifOwnedBy: pasteGeneration)
+        self.enterAwaitingCopy(text)
       }
     }
   }
 
+  /// Stops dictation and enters persistent `.awaitingCopy` (Plan B Alchemy Split) without touching
+  /// the system clipboard or silently persisting anything on disk.
+  func enterAwaitingCopy(_ text: String) {
+    teardown()
+    focus = nil
+    handsFree = false
+    level = 0
+    lastError = nil
+    clipboardRoute = true
+    pendingCopyText = text
+    transcript = text
+    phase = .awaitingCopy
+    if installed || panel != nil {
+      showCapsule()
+    }
+  }
+
+  /// Explicit user click on the warm sand-gold Copy pebble: writes to clipboard now, plays reverse
+  /// Gooey merge + platinum ✓, then dismisses the HUD cleanly.
+  func confirmPendingCopy() {
+    guard phase == .awaitingCopy else { return }
+    let text = pendingCopyText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else {
+      cancel()
+      return
+    }
+    pendingCopyText = ""
+    transcript = ""
+    clipboard.writeDirect(text)
+    complete(.clipboard)
+  }
+
+  /// Explicit user click on the left pod's hover ×: discards unsaved transcript without touching clipboard.
+  func dismissPendingCopy() {
+    guard phase == .awaitingCopy else { return }
+    SoundEffects.shared.play(.cancel, enabled: soundEnabled)
+    cancel()
+  }
+
   func complete(_ destination: DeliveryDestination) {
-    saveLastTranscript(transcript, destination: destination)
     lastError = nil
     teardown()
+    pendingCopyText = ""
+    transcript = ""
     clipboardRoute = (destination != .cursor)
     phase = .feedback(destination)
 
@@ -606,9 +704,10 @@ final class DictationEngine {
       SoundEffects.shared.play(.copied, enabled: soundEnabled)
     }
 
-    // Play the A1 contracting hairline + platinum checkmark cleanly before fading out.
-    let holdDelay: TimeInterval = destination == .cursor ? 0.42 : 0.56
-    let fadeDuration: TimeInterval = 0.14
+    // Cursor paste plays quick A1 ✓ (0.42s); manual copy plays reverse ease-in-out Gooey merge
+    // (0.34s) + A1 ✓ (0.44s) before fading out.
+    let holdDelay: TimeInterval = destination == .cursor ? 0.42 : 0.78
+    let fadeDuration: TimeInterval = destination == .cursor ? 0.14 : 0.16
     panel?.dismiss(after: holdDelay, duration: fadeDuration)
 
     let token = generation
@@ -640,16 +739,10 @@ final class DictationEngine {
   func handleSessionFailure(_ reason: String) {
     let partial = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     if !partial.isEmpty {
-      // Never lose captured speech: safely place partial text into clipboard / lastTranscript.
-      MurmurLog.error("Session interrupted (\(reason)); preserved partial transcript")
-      transcript = partial
-      focus = nil
-      clipboardRoute = true
-      if clipboard.write(partial) != nil {
-        complete(.clipboard)
-      } else {
-        complete(.saved)
-      }
+      // Hold partial speech in the persistent Alchemy Split HUD without silently overwriting
+      // the clipboard or persisting anything to disk.
+      MurmurLog.error("Session interrupted (\(reason)); holding partial transcript for manual copy")
+      enterAwaitingCopy(partial)
       return
     }
     showNotice(.error(reason))
@@ -681,25 +774,6 @@ final class DictationEngine {
     }
   }
 
-  // MARK: - Single Last-Transcript Safety Net
-  func saveLastTranscript(_ text: String, destination: DeliveryDestination) {
-    let entry = LastTranscript(
-      text: text,
-      destination: destination,
-      provider: activeProvider ?? provider
-    )
-    lastTranscript = entry
-    if let data = try? JSONEncoder().encode(entry) {
-      defaults.set(data, forKey: "lastTranscript")
-    }
-  }
-
-  func pruneLastTranscript(now: Date = Date()) {
-    guard let entry = lastTranscript, entry.date <= now.addingTimeInterval(-86_400) else { return }
-    lastTranscript = nil
-    defaults.removeObject(forKey: "lastTranscript")
-  }
-
   // MARK: - Teardown & Presentation
   func shutdown() {
     configStore.stopWatching()
@@ -712,11 +786,6 @@ final class DictationEngine {
     }
     observers.removeAll()
     installed = false
-
-    let partial = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !partial.isEmpty && (phase.isActiveSession || phase == .delivering) {
-      saveLastTranscript(partial, destination: .saved)
-    }
     cancel()
   }
 
@@ -736,11 +805,11 @@ final class DictationEngine {
     resumedClosingCount = nil
     stopOnRelease = false
     focus = nil
-    activeProvider = nil
     panel?.hideImmediately()
     phase = .idle
     handsFree = false
     clipboardRoute = false
+    pendingCopyText = ""
     transcript = ""
     prefix = ""
     level = 0
@@ -753,6 +822,12 @@ final class DictationEngine {
         guard let self, case .notice(let signal) = self.phase else { return }
         self.cancel()
         self.onNoticeAction?(signal)
+      }
+      hud.onConfirmPendingCopy = { [weak self] in
+        self?.confirmPendingCopy()
+      }
+      hud.onDismissPendingCopy = { [weak self] in
+        self?.dismissPendingCopy()
       }
       panel = hud
     }

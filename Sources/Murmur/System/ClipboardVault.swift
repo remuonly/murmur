@@ -43,6 +43,16 @@ final class ClipboardVault {
     return ownedGeneration
   }
 
+  /// Explicit user-triggered copy: writes directly to the pasteboard and drops any prior snapshot
+  /// so the app never silently retains previous clipboard payloads.
+  @discardableResult
+  func writeDirect(_ text: String) -> Bool {
+    savedItems.removeAll()
+    ownedGeneration = -1
+    board.clearContents()
+    return board.setString(text, forType: .string)
+  }
+
   func restore(ifOwnedBy owner: Int? = nil) {
     guard restorable, owner == nil || owner == ownedGeneration else { return }
     ownedGeneration = board.clearContents()
