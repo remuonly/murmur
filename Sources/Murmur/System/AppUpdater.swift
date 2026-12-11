@@ -41,7 +41,7 @@ struct AppVersion: Comparable, Equatable, Hashable, Sendable, CustomStringConver
     {
       return parsed
     }
-    return AppVersion(major: 0, minor: 1, patch: 14)
+    return AppVersion(major: 0, minor: 1, patch: 15)
   }
 
   static var buildNumber: String {

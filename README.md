@@ -79,7 +79,7 @@ swift test
 ```
 
 - **权限永久保留原理**：`setup_signing.sh` 在登录钥匙串创建 10 年期 `"Murmur Code Signing"` 证书；`build_and_run.sh` 将应用的 Designated Requirement 固定绑定到 `(Bundle ID + 证书叶节点指纹)`（而非每次编译都会变化的 `cdhash`），配合 `/Applications/Murmur.app` 固定安装路径与 `renamex_np` 原子原地替换，升级版本后 macOS TCC 权限 100% 延续。
-- **应用内更新**：菜单栏提供 `检查更新（v0.1.14）`，自动查询 GitHub Releases；下载后会校验 **SHA-256 + `codesign --strict` + 签名证书一致性**，确认不会破坏系统权限后再原地原子替换并自动重启。
+- **应用内更新**：菜单栏提供 `检查更新（v0.1.15）`，自动查询 GitHub Releases；下载后会校验 **SHA-256 + `codesign --strict` + 签名证书一致性**，确认不会破坏系统权限后再原地原子替换并自动重启。
 
 可选验证：
 
