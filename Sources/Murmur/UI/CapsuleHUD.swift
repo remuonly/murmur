@@ -537,7 +537,17 @@ final class OpticalCapsuleView: NSView {
   private let cryoOverlayView = CryoSplitOverlayView()
 
   private var displayTimer: Timer?
+  private var currentTimerInterval: TimeInterval?
+  private var lastLoggedOuterLevel: Double = -1
+  private var lastSplitBlurKey: SplitBlurLayoutKey?
   private var trackingArea: NSTrackingArea?
+
+  private struct SplitBlurLayoutKey: Equatable {
+    let visible: Bool
+    let left: NSRect?
+    let right: NSRect?
+    let hasLiveBackdropBlur: Bool
+  }
 
   // Unified click + drag state
   private var mouseDownLocation: NSPoint?
@@ -621,23 +631,45 @@ final class OpticalCapsuleView: NSView {
 
   private func syncSplitBlurFrames() {
     guard usesCryoSplitRenderer else {
+      let key = SplitBlurLayoutKey(
+        visible: false, left: nil, right: nil, hasLiveBackdropBlur: false)
+      guard lastSplitBlurKey != key else { return }
+      lastSplitBlurKey = key
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
       leftSplitBlur.isHidden = true
       rightSplitBlur.isHidden = true
+      CATransaction.commit()
       cryoOverlayView.hasLiveBackdropBlur = false
       return
     }
     let split = cryoOverlayView.currentSplitBlurFrames(in: bounds)
+    let hasWindow = (window != nil)
     if let left = split.left, let right = split.right {
+      let key = SplitBlurLayoutKey(
+        visible: true, left: left, right: right, hasLiveBackdropBlur: hasWindow)
+      guard lastSplitBlurKey != key else { return }
+      lastSplitBlurKey = key
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
       leftSplitBlur.isHidden = false
       rightSplitBlur.isHidden = false
       leftSplitBlur.frame = left
       leftSplitBlur.layer?.cornerRadius = left.height * 0.5
       rightSplitBlur.frame = right
       rightSplitBlur.layer?.cornerRadius = right.height * 0.5
-      cryoOverlayView.hasLiveBackdropBlur = (window != nil)
+      CATransaction.commit()
+      cryoOverlayView.hasLiveBackdropBlur = hasWindow
     } else {
+      let key = SplitBlurLayoutKey(
+        visible: false, left: nil, right: nil, hasLiveBackdropBlur: false)
+      guard lastSplitBlurKey != key else { return }
+      lastSplitBlurKey = key
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
       leftSplitBlur.isHidden = true
       rightSplitBlur.isHidden = true
+      CATransaction.commit()
       cryoOverlayView.hasLiveBackdropBlur = false
     }
   }
@@ -682,19 +714,43 @@ final class OpticalCapsuleView: NSView {
     state.level = level
   }
 
-  func startAnimatingIfNeeded() {
-    let shouldAnimate: Bool
+  /// Adaptive animation frame interval:
+  /// - 60 fps during active listening / finalizing / transitions / notice
+  /// - 24 fps during settled `.awaitingCopy` slow ambient breath (`elapsed >= 0.65s`)
+  /// - nil (0 fps) when idle, Reduce Motion enabled, or settled `.empty` / `.feedback` static frame
+  private func desiredFrameInterval(now: TimeInterval = Date.timeIntervalSinceReferenceDate)
+    -> TimeInterval?
+  {
+    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return nil }
+    let elapsed = max(0, now - canvasView.phaseEnteredAt)
     switch state.phase {
-    case .listening, .finalizing, .delivering, .awaitingCopy, .feedback, .empty, .notice:
-      shouldAnimate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     case .idle:
-      shouldAnimate = false
+      return nil
+    case .listening, .finalizing, .delivering, .notice:
+      return 1.0 / 60.0
+    case .awaitingCopy:
+      return elapsed < 0.65 ? (1.0 / 60.0) : (1.0 / 24.0)
+    case .feedback(let dest):
+      let activeLimit: TimeInterval = (dest == .clipboard) ? 0.72 : 0.38
+      return elapsed < activeLimit ? (1.0 / 60.0) : nil
+    case .empty:
+      return elapsed < 0.28 ? (1.0 / 60.0) : nil
     }
+  }
 
-    if shouldAnimate {
-      guard displayTimer == nil else { return }
-      let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-        Task { @MainActor [weak self] in
+  /// Exposed for unit testing of adaptive FPS throttling and zero-FPS idle stop.
+  var currentAnimationInterval: TimeInterval? { currentTimerInterval }
+
+  func startAnimatingIfNeeded() {
+    let targetInterval = desiredFrameInterval()
+    if let interval = targetInterval {
+      if displayTimer != nil, let cur = currentTimerInterval, abs(cur - interval) < 0.0005 {
+        return
+      }
+      displayTimer?.invalidate()
+      currentTimerInterval = interval
+      let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated {
           self?.tickFrame()
         }
       }
@@ -714,18 +770,31 @@ final class OpticalCapsuleView: NSView {
     let target = state.phase == .listening ? state.level : 0
     let alpha = target > displayLevel ? 0.36 : 0.16
     displayLevel += (target - displayLevel) * alpha
+
     if usesCryoSplitRenderer {
       syncSplitBlurFrames()
       cryoOverlayView.needsDisplay = true
     } else {
-      outerShadowAndHaloView.needsDisplay = true
+      // Only redraw OuterAmbientLiftView during ticks when `.listening` halo intensity actually moves;
+      // static phases (.finalizing, .delivering, .empty, .feedback, .notice) already drew on phase entry.
+      if state.phase == .listening && abs(displayLevel - lastLoggedOuterLevel) > 0.002 {
+        lastLoggedOuterLevel = displayLevel
+        outerShadowAndHaloView.needsDisplay = true
+      }
       canvasView.needsDisplay = true
+    }
+
+    // Re-evaluate adaptive FPS (e.g., step settled .awaitingCopy 60->24fps or stop settled .empty/.feedback).
+    let nextInterval = desiredFrameInterval()
+    if nextInterval != currentTimerInterval {
+      startAnimatingIfNeeded()
     }
   }
 
   func stopAnimating() {
     displayTimer?.invalidate()
     displayTimer = nil
+    currentTimerInterval = nil
   }
 
   // MARK: - Pointer Hover, Click & Drag Handling
@@ -877,14 +946,182 @@ final class OpticalCapsuleView: NSView {
   }
 }
 
+// MARK: - Shared Static CoreGraphics Caches & Precomputed Window LUTs (Workstream 6)
+@MainActor
+private enum HUDRenderCache {
+  static let deviceRGB: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+
+  static let airGlazeGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(white: 1.0, alpha: 0.12).cgColor,
+      NSColor(white: 1.0, alpha: 0.03).cgColor,
+    ] as CFArray,
+    locations: [0.0, 1.0]
+  )
+
+  static let airSheenGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(white: 1.0, alpha: 0.20).cgColor,
+      NSColor(white: 1.0, alpha: 0.04).cgColor,
+      NSColor(white: 1.0, alpha: 0.0).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.55, 1.0]
+  )
+
+  static let mergedMistGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(red: 0.71, green: 0.89, blue: 1.0, alpha: 0.10).cgColor,
+      NSColor(red: 0.71, green: 0.89, blue: 1.0, alpha: 0.0).cgColor,
+    ] as CFArray,
+    locations: [0.0, 1.0]
+  )
+
+  static let mergedSheenGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(white: 1.0, alpha: 0.21).cgColor,
+      NSColor(white: 1.0, alpha: 0.04).cgColor,
+      NSColor(white: 1.0, alpha: 0.0).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.55, 1.0]
+  )
+
+  static let mergedRimGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(red: 0.91, green: 0.96, blue: 1.0, alpha: 0.56).cgColor,
+      NSColor(red: 0.73, green: 0.89, blue: 1.0, alpha: 0.18).cgColor,
+      NSColor(white: 1.0, alpha: 0.24).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.48, 1.0]
+  )
+
+  static let rimSetupGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(red: 0.92, green: 0.79, blue: 0.56, alpha: 0.62).cgColor,
+      NSColor(red: 0.92, green: 0.95, blue: 1.0, alpha: 0.14).cgColor,
+      NSColor(white: 1.0, alpha: 0.22).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.48, 1.0]
+  )
+
+  static let rimErrorGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(red: 0.94, green: 0.62, blue: 0.58, alpha: 0.62).cgColor,
+      NSColor(red: 0.92, green: 0.95, blue: 1.0, alpha: 0.14).cgColor,
+      NSColor(white: 1.0, alpha: 0.22).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.48, 1.0]
+  )
+
+  static let rimHandsFreeGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(red: 1.0, green: 0.73, blue: 0.70, alpha: 0.68).cgColor,
+      NSColor(red: 0.96, green: 0.65, blue: 0.62, alpha: 0.22).cgColor,
+      NSColor(red: 1.0, green: 0.77, blue: 0.75, alpha: 0.32).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.48, 1.0]
+  )
+
+  static let rimFinalizingGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(red: 0.87, green: 0.95, blue: 1.0, alpha: 0.54).cgColor,
+      NSColor(red: 0.73, green: 0.89, blue: 1.0, alpha: 0.18).cgColor,
+      NSColor(white: 1.0, alpha: 0.24).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.48, 1.0]
+  )
+
+  static let rimDefaultGrad: CGGradient? = CGGradient(
+    colorsSpace: deviceRGB,
+    colors: [
+      NSColor(white: 1.0, alpha: 0.48).cgColor,
+      NSColor(red: 0.92, green: 0.95, blue: 1.0, alpha: 0.14).cgColor,
+      NSColor(white: 1.0, alpha: 0.22).cgColor,
+    ] as CFArray,
+    locations: [0.0, 0.48, 1.0]
+  )
+
+  /// Precomputed `pow(sin(u * .pi), 1.12)` for `steps = 68` (eliminates 345 `pow()`/frame).
+  static let listeningWindowLUT: [Double] = (0...68).map { i in
+    let u = Double(i) / 68.0
+    return pow(sin(u * .pi), 1.12)
+  }
+
+  /// Precomputed `sin(u * .pi)` for finalizing pulse `steps = 54`.
+  static let finalizingWindowLUT: [Double] = (0...54).map { i in
+    let u = Double(i) / 54.0
+    return sin(u * .pi)
+  }
+
+  /// Precomputed `pow(sin(u * .pi * 0.85), 1.3) * (1.0 - pow(u, 1.8))` for funnel silk `steps = 40`.
+  static let funnelWindowLUT: [Double] = (0...40).map { i in
+    let u = Double(i) / 40.0
+    return pow(sin(u * .pi * 0.85), 1.3) * (1.0 - pow(u, 1.8))
+  }
+}
+
 // MARK: - Airy Outer Drop Shadow & Ambient Lift (Strictly Outside Pill Perimeter via Even-Odd Clip)
 @MainActor
 private final class OuterAmbientLiftView: NSView {
+  private struct DropShadowCacheKey: Equatable {
+    let boundsSize: CGSize
+    let pillRect: CGRect
+    let scale: CGFloat
+  }
+
   var providerState: () -> CapsuleVisualState = { CapsuleVisualState() }
   var pillRect: NSRect = .zero
   var fixedTime: TimeInterval?
 
+  private var cachedShadowKey: DropShadowCacheKey?
+  private var cachedShadowImage: CGImage?
+
   override var isFlipped: Bool { false }
+
+  private func staticDropShadowImage(pillPath: CGPath, scale: CGFloat) -> CGImage? {
+    let key = DropShadowCacheKey(boundsSize: bounds.size, pillRect: pillRect, scale: scale)
+    if cachedShadowKey == key, let cached = cachedShadowImage {
+      return cached
+    }
+    let pxW = max(1, Int(ceil(bounds.width * scale)))
+    let pxH = max(1, Int(ceil(bounds.height * scale)))
+    guard
+      let offCtx = CGContext(
+        data: nil,
+        width: pxW,
+        height: pxH,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: HUDRenderCache.deviceRGB,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+      )
+    else { return nil }
+    offCtx.scaleBy(x: scale, y: scale)
+    offCtx.addRect(bounds)
+    offCtx.addPath(pillPath)
+    offCtx.clip(using: .evenOdd)
+    // CoreGraphics `setShadow` takes offset & blur in base (device) space, unaffected by CTM scale.
+    offCtx.setShadow(
+      offset: CGSize(width: 0, height: -7 * scale),
+      blur: 18 * scale,
+      color: NSColor(white: 0.0, alpha: 0.34).cgColor
+    )
+    offCtx.setFillColor(NSColor.black.cgColor)
+    offCtx.addPath(pillPath)
+    offCtx.fillPath()
+    let img = offCtx.makeImage()
+    cachedShadowKey = key
+    cachedShadowImage = img
+    return img
+  }
 
   override func draw(_ dirtyRect: NSRect) {
     guard let ctx = NSGraphicsContext.current?.cgContext, pillRect.width > 0 else { return }
@@ -900,20 +1137,29 @@ private final class OuterAmbientLiftView: NSView {
       transform: nil
     )
 
-    // 1. Weightless outer drop shadow strictly outside pill perimeter (never darkens frosted glass)
-    ctx.saveGState()
-    ctx.addRect(bounds)
-    ctx.addPath(pillPath)
-    ctx.clip(using: .evenOdd)
-    ctx.setShadow(
-      offset: CGSize(width: 0, height: -7),
-      blur: 18,
-      color: NSColor(white: 0.0, alpha: 0.34).cgColor
+    // 1. Weightless outer drop shadow strictly outside pill perimeter (cached alpha-masked CGImage
+    //    keyed by bounds/pillRect/scale — never rasterizes NSVisualEffectView or covers glass!)
+    let backingScale = max(
+      1.0,
+      min(3.0, round(hypot(ctx.userSpaceToDeviceSpaceTransform.a, ctx.userSpaceToDeviceSpaceTransform.b)))
     )
-    ctx.setFillColor(NSColor.black.cgColor)
-    ctx.addPath(pillPath)
-    ctx.fillPath()
-    ctx.restoreGState()
+    if let shadowImg = staticDropShadowImage(pillPath: pillPath, scale: backingScale) {
+      ctx.draw(shadowImg, in: bounds)
+    } else {
+      ctx.saveGState()
+      ctx.addRect(bounds)
+      ctx.addPath(pillPath)
+      ctx.clip(using: .evenOdd)
+      ctx.setShadow(
+        offset: CGSize(width: 0, height: -7),
+        blur: 18,
+        color: NSColor(white: 0.0, alpha: 0.34).cgColor
+      )
+      ctx.setFillColor(NSColor.black.cgColor)
+      ctx.addPath(pillPath)
+      ctx.fillPath()
+      ctx.restoreGState()
+    }
 
     // 2. Subtle diffused outer optical halo for active listening / notice states
     switch state.phase {
@@ -959,6 +1205,12 @@ private final class CryoSplitOverlayView: NSView {
   var hoverZone: SplitHoverZone = .none
   var pressedZone: SplitHoverZone = .none
   var hasLiveBackdropBlur: Bool = false
+
+  /// Reusable scratch point buffers (5 strands x 69 vertices) — zero per-frame array allocations.
+  private var scratchCurves: [[CGPoint]] = Array(
+    repeating: Array(repeating: .zero, count: 69),
+    count: 5
+  )
 
   override var isFlipped: Bool { false }
 
@@ -1231,7 +1483,7 @@ private final class CryoSplitOverlayView: NSView {
       NSColor(red: 0.81, green: 0.93, blue: 1.0, alpha: 0.72).cgColor,
     ]
     if let tg = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
+      colorsSpace: HUDRenderCache.deviceRGB,
       colors: threadColors as CFArray,
       locations: [0.0, 0.5, 1.0]
     ) {
@@ -1372,14 +1624,7 @@ private final class CryoSplitOverlayView: NSView {
     ctx.setFillColor(NSColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 0.44).cgColor)
     ctx.fill(CGRect(x: x0 - 4, y: -r - 2, width: (x1 - x0) + 8, height: r * 2 + 4))
 
-    if let vGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
-      colors: [
-        NSColor(white: 1.0, alpha: 0.12).cgColor,
-        NSColor(white: 1.0, alpha: 0.03).cgColor,
-      ] as CFArray,
-      locations: [0.0, 1.0]
-    ) {
+    if let vGrad = HUDRenderCache.airGlazeGrad {
       ctx.drawLinearGradient(
         vGrad,
         start: CGPoint(x: 0, y: r),
@@ -1390,14 +1635,7 @@ private final class CryoSplitOverlayView: NSView {
 
     // Center harmonic cool mist glow
     let cx = (x0 + x1) * 0.5
-    if let ig = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
-      colors: [
-        NSColor(red: 0.71, green: 0.89, blue: 1.0, alpha: 0.10).cgColor,
-        NSColor(red: 0.71, green: 0.89, blue: 1.0, alpha: 0.0).cgColor,
-      ] as CFArray,
-      locations: [0.0, 1.0]
-    ) {
+    if let ig = HUDRenderCache.mergedMistGrad {
       ctx.drawRadialGradient(
         ig,
         startCenter: CGPoint(x: cx, y: 0),
@@ -1409,15 +1647,7 @@ private final class CryoSplitOverlayView: NSView {
     }
 
     // Top optical liquid meniscus refraction
-    if let sGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
-      colors: [
-        NSColor(white: 1.0, alpha: 0.21).cgColor,
-        NSColor(white: 1.0, alpha: 0.04).cgColor,
-        NSColor(white: 1.0, alpha: 0.0).cgColor,
-      ] as CFArray,
-      locations: [0.0, 0.55, 1.0]
-    ) {
+    if let sGrad = HUDRenderCache.mergedSheenGrad {
       ctx.drawLinearGradient(
         sGrad,
         start: CGPoint(x: 0, y: r),
@@ -1464,15 +1694,7 @@ private final class CryoSplitOverlayView: NSView {
     ctx.setLineWidth(0.98)
     ctx.replacePathWithStrokedPath()
     ctx.clip()
-    if let rGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
-      colors: [
-        NSColor(red: 0.91, green: 0.96, blue: 1.0, alpha: 0.56).cgColor,
-        NSColor(red: 0.73, green: 0.89, blue: 1.0, alpha: 0.18).cgColor,
-        NSColor(white: 1.0, alpha: 0.24).cgColor,
-      ] as CFArray,
-      locations: [0.0, 0.48, 1.0]
-    ) {
+    if let rGrad = HUDRenderCache.mergedRimGrad {
       ctx.drawLinearGradient(
         rGrad,
         start: CGPoint(x: 0, y: r),
@@ -1544,7 +1766,7 @@ private final class CryoSplitOverlayView: NSView {
     ctx.fill(CGRect(x: x0 - 4, y: -r - 2, width: (x1 - x0) + 8, height: r * 2 + 4))
 
     if let bodyGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
+      colorsSpace: HUDRenderCache.deviceRGB,
       colors: [topGlaze.cgColor, botGlaze.cgColor] as CFArray,
       locations: [0.0, 1.0]
     ) {
@@ -1559,7 +1781,7 @@ private final class CryoSplitOverlayView: NSView {
     if let innerGlow {
       let glowColors = [innerGlow.cgColor, innerGlow.withAlphaComponent(0).cgColor]
       if let ig = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colorsSpace: HUDRenderCache.deviceRGB,
         colors: glowColors as CFArray,
         locations: [0.0, 1.0]
       ) {
@@ -1581,7 +1803,7 @@ private final class CryoSplitOverlayView: NSView {
         NSColor(white: 1.0, alpha: 0.0).cgColor,
       ]
       if let sGrad = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colorsSpace: HUDRenderCache.deviceRGB,
         colors: sheenColors as CFArray,
         locations: [0.0, 0.55, 1.0]
       ) {
@@ -1602,7 +1824,7 @@ private final class CryoSplitOverlayView: NSView {
         sweepColor.withAlphaComponent(0).cgColor,
       ]
       if let swGrad = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colorsSpace: HUDRenderCache.deviceRGB,
         colors: sweepColors as CFArray,
         locations: [0.0, 0.5, 1.0]
       ) {
@@ -1623,7 +1845,7 @@ private final class CryoSplitOverlayView: NSView {
     ctx.replacePathWithStrokedPath()
     ctx.clip()
     if let rimGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
+      colorsSpace: HUDRenderCache.deviceRGB,
       colors: [rimTop.cgColor, rimMid.cgColor, rimBot.cgColor] as CFArray,
       locations: [0.0, 0.48, 1.0]
     ) {
@@ -1685,12 +1907,13 @@ private final class CryoSplitOverlayView: NSView {
         color: NSColor(red: 0.94, green: 0.97, blue: 1.0, alpha: 0.78 * alpha)),
     ]
 
+    let funnelLUT = HUDRenderCache.funnelWindowLUT
     for s in strands {
       ctx.beginPath()
       for i in 0...steps {
         let u = Double(i) / Double(steps)
         let x = SilkSplitGeometry.lerp(xStart, xEnd, CGFloat(u))
-        let funnel = pow(sin(u * .pi * 0.85), 1.3) * (1.0 - pow(u, 1.8))
+        let funnel = funnelLUT[i]
         let y = sin(u * 5.8 - now * s.speed + s.phase) * s.amp * funnel
         let pt = CGPoint(x: x, y: CGFloat(y))
         if i == 0 { ctx.move(to: pt) } else { ctx.addLine(to: pt) }
@@ -1821,6 +2044,12 @@ private final class AiryOpticalCanvasView: NSView {
   var phaseEnteredAt: TimeInterval = Date.timeIntervalSinceReferenceDate
   var hasLiveBackdropBlur: Bool = false
 
+  /// Reusable scratch point buffers (5 strands x 69 vertices) — zero per-frame array allocations.
+  private var scratchCurves: [[CGPoint]] = Array(
+    repeating: Array(repeating: .zero, count: 69),
+    count: 5
+  )
+
   override var isFlipped: Bool { false }
 
   override func draw(_ dirtyRect: NSRect) {
@@ -1843,13 +2072,7 @@ private final class AiryOpticalCanvasView: NSView {
     ctx.setFillColor(NSColor(red: 0.09, green: 0.11, blue: 0.15, alpha: veilAlpha).cgColor)
     ctx.fill(rect)
 
-    let glazeColors = [
-      NSColor(white: 1.0, alpha: 0.12).cgColor,
-      NSColor(white: 1.0, alpha: 0.03).cgColor,
-    ]
-    if let glazeGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glazeColors as CFArray, locations: [0, 1])
-    {
+    if let glazeGrad = HUDRenderCache.airGlazeGrad {
       ctx.drawLinearGradient(
         glazeGrad,
         start: CGPoint(x: rect.midX, y: rect.maxY),
@@ -1861,16 +2084,7 @@ private final class AiryOpticalCanvasView: NSView {
     // Delicate top optical liquid meniscus catchlight
     let sheenH = rect.height * 0.48
     let sheenRect = CGRect(x: rect.minX, y: rect.maxY - sheenH, width: rect.width, height: sheenH)
-    let sheenColors = [
-      NSColor(white: 1.0, alpha: 0.20).cgColor,
-      NSColor(white: 1.0, alpha: 0.04).cgColor,
-      NSColor(white: 1.0, alpha: 0.0).cgColor,
-    ]
-    if let sheenGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
-      colors: sheenColors as CFArray,
-      locations: [0.0, 0.55, 1.0]
-    ) {
+    if let sheenGrad = HUDRenderCache.airSheenGrad {
       ctx.drawLinearGradient(
         sheenGrad,
         start: CGPoint(x: rect.midX, y: sheenRect.maxY),
@@ -1912,40 +2126,18 @@ private final class AiryOpticalCanvasView: NSView {
     ctx.replacePathWithStrokedPath()
     ctx.clip()
 
-    let topColor: NSColor
-    let midColor: NSColor
-    let botColor: NSColor
+    let rimGrad: CGGradient?
     if case .notice(let signal) = state.phase {
-      topColor =
-        signal.isSetupRequired
-        ? NSColor(red: 0.92, green: 0.79, blue: 0.56, alpha: 0.62)
-        : NSColor(red: 0.94, green: 0.62, blue: 0.58, alpha: 0.62)
-      midColor = NSColor(red: 0.92, green: 0.95, blue: 1.0, alpha: 0.14)
-      botColor = NSColor(white: 1.0, alpha: 0.22)
+      rimGrad = signal.isSetupRequired ? HUDRenderCache.rimSetupGrad : HUDRenderCache.rimErrorGrad
     } else if state.handsFree && state.phase == .listening {
-      topColor = NSColor(red: 1.0, green: 0.73, blue: 0.70, alpha: 0.68)
-      midColor = NSColor(red: 0.96, green: 0.65, blue: 0.62, alpha: 0.22)
-      botColor = NSColor(red: 1.0, green: 0.77, blue: 0.75, alpha: 0.32)
+      rimGrad = HUDRenderCache.rimHandsFreeGrad
     } else if state.phase == .finalizing || state.phase == .delivering {
-      topColor = NSColor(red: 0.87, green: 0.95, blue: 1.0, alpha: 0.54)
-      midColor = NSColor(red: 0.73, green: 0.89, blue: 1.0, alpha: 0.18)
-      botColor = NSColor(white: 1.0, alpha: 0.24)
+      rimGrad = HUDRenderCache.rimFinalizingGrad
     } else {
-      topColor = NSColor(white: 1.0, alpha: 0.48)
-      midColor = NSColor(red: 0.92, green: 0.95, blue: 1.0, alpha: 0.14)
-      botColor = NSColor(white: 1.0, alpha: 0.22)
+      rimGrad = HUDRenderCache.rimDefaultGrad
     }
 
-    let rimColors = [
-      topColor.cgColor,
-      midColor.cgColor,
-      botColor.cgColor,
-    ]
-    if let rimGrad = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
-      colors: rimColors as CFArray,
-      locations: [0.0, 0.48, 1.0]
-    ) {
+    if let rimGrad {
       ctx.drawLinearGradient(
         rimGrad,
         start: CGPoint(x: rect.midX, y: rect.maxY),
@@ -1974,7 +2166,7 @@ private final class AiryOpticalCanvasView: NSView {
       ? NSColor(red: 0.97, green: 0.56, blue: 0.53, alpha: 0.12 + env * 0.14)
       : NSColor(red: 0.69, green: 0.89, blue: 1.0, alpha: 0.09 + env * 0.14)
     if let radial = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
+      colorsSpace: HUDRenderCache.deviceRGB,
       colors: [glowStart.cgColor, glowStart.withAlphaComponent(0).cgColor] as CFArray,
       locations: [0.0, 1.0]
     ) {
@@ -2037,30 +2229,30 @@ private final class AiryOpticalCanvasView: NSView {
         glow: true),
     ]
 
-    var curves: [[CGPoint]] = []
-    curves.reserveCapacity(strands.count)
-    for s in strands {
-      var pts: [CGPoint] = []
-      pts.reserveCapacity(steps + 1)
+    let winLUT = HUDRenderCache.listeningWindowLUT
+    let baseAmp = 2.6 + env * 15.8
+    for (sIdx, s) in strands.enumerated() {
+      let sScale = baseAmp * s.scale
+      let t1 = time * s.speed
+      let t2 = time * (s.speed * 0.58)
+      let f2 = s.freq * 1.6
       for i in 0...steps {
         let u = Double(i) / Double(steps)
-        let win = pow(sin(u * .pi), 1.12)
-        let amp = (2.6 + env * 15.8) * s.scale * win
+        let amp = sScale * winLUT[i]
         let dy =
-          (sin(u * s.freq - time * s.speed + s.phase) * 0.72
-            + sin(u * s.freq * 1.6 + time * (s.speed * 0.58) - s.phase) * 0.28) * amp
-        pts.append(CGPoint(x: x0 + CGFloat(u) * span, y: midY + CGFloat(dy)))
+          (sin(u * s.freq - t1 + s.phase) * 0.72
+            + sin(u * f2 + t2 - s.phase) * 0.28) * amp
+        scratchCurves[sIdx][i] = CGPoint(x: x0 + CGFloat(u) * span, y: midY + CGFloat(dy))
       }
-      curves.append(pts)
     }
 
     // Gossamer optical silk veil between main strand (4) and upper harmonic strand (2)
     ctx.saveGState()
     ctx.beginPath()
-    for (idx, pt) in curves[4].enumerated() {
+    for (idx, pt) in scratchCurves[4].enumerated() {
       if idx == 0 { ctx.move(to: pt) } else { ctx.addLine(to: pt) }
     }
-    for pt in curves[2].reversed() {
+    for pt in scratchCurves[2].reversed() {
       ctx.addLine(to: pt)
     }
     ctx.closePath()
@@ -2080,7 +2272,7 @@ private final class AiryOpticalCanvasView: NSView {
           : NSColor(red: 0.67, green: 0.89, blue: 1.0, alpha: 0.58))
         : nil
       strokePolyline(
-        curves[idx],
+        scratchCurves[idx],
         color: s.color,
         lineWidth: s.lineWidth,
         glowColor: glowColor,
@@ -2141,13 +2333,14 @@ private final class AiryOpticalCanvasView: NSView {
         color: NSColor(red: 0.97, green: 0.99, blue: 1.0, alpha: 0.94)),
     ]
 
+    let finLUT = HUDRenderCache.finalizingWindowLUT
     for layer in layers {
       ctx.saveGState()
       ctx.beginPath()
       let focusU = max(0.12, min(0.88, centerU + layer.offset))
       for i in 0...steps {
         let u = Double(i) / Double(steps)
-        let win = sin(u * .pi)
+        let win = finLUT[i]
         let dist = (u - focusU) * 3.6
         let dy = sin(u * 15.0 + time * layer.speed) * layer.amp * exp(-dist * dist) * win
         let pt = CGPoint(x: x0 + CGFloat(u) * span, y: midY + CGFloat(dy))
@@ -2226,7 +2419,7 @@ private final class AiryOpticalCanvasView: NSView {
 
     let glowCenter = CGPoint(x: rect.midX, y: midY)
     if let radial = CGGradient(
-      colorsSpace: CGColorSpaceCreateDeviceRGB(),
+      colorsSpace: HUDRenderCache.deviceRGB,
       colors: [accent.withAlphaComponent(0.14).cgColor, accent.withAlphaComponent(0).cgColor]
         as CFArray,
       locations: [0.0, 1.0]

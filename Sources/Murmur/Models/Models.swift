@@ -52,7 +52,7 @@ enum NoticeSignal: Equatable, Sendable {
     }
   }
 
-  /// Human-readable status string shown only in the read-only menu bar & log file (never in HUD).
+  /// Human-readable status string shown only in the read-only menu bar (never in HUD or raw disk logs).
   var statusText: String {
     switch self {
     case .missingKey(let provider):
@@ -63,6 +63,21 @@ enum NoticeSignal: Equatable, Sendable {
       "配置解析失败：\(detail)"
     case .error(let message):
       message
+    }
+  }
+
+  /// Strict low-cardinality allowlisted code safe for OSLog and disk logs (never contains raw
+  /// server payloads, URLs, transcripts, or arbitrary user strings).
+  var safeLogCode: String {
+    switch self {
+    case .missingKey(let provider):
+      "missing_key_\(provider.rawValue)"
+    case .missingMic:
+      "missing_mic"
+    case .configError:
+      "config_parse_error"
+    case .error:
+      "runtime_error"
     }
   }
 }

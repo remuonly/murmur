@@ -54,6 +54,7 @@ struct MurmurConfig: Codable, Equatable, Sendable {
   var audio: AudioSettings
   var launchAtLogin: Bool
   var checkUpdates: Bool
+  var prewarm: Bool
 
   enum CodingKeys: String, CodingKey {
     case provider
@@ -62,6 +63,7 @@ struct MurmurConfig: Codable, Equatable, Sendable {
     case audio
     case launchAtLogin = "launch_at_login"
     case checkUpdates = "check_updates"
+    case prewarm
   }
 
   static let defaultTemplate = MurmurConfig(
@@ -78,7 +80,8 @@ struct MurmurConfig: Codable, Equatable, Sendable {
     ),
     audio: AudioSettings(inputDevice: "default", soundEffects: true),
     launchAtLogin: false,
-    checkUpdates: true
+    checkUpdates: true,
+    prewarm: false
   )
 
   init(
@@ -89,7 +92,8 @@ struct MurmurConfig: Codable, Equatable, Sendable {
       apiKey: "$OPENAI_API_KEY", model: TranscriberProvider.openai.defaultModel, baseURL: ""),
     audio: AudioSettings = AudioSettings(),
     launchAtLogin: Bool = false,
-    checkUpdates: Bool = true
+    checkUpdates: Bool = true,
+    prewarm: Bool = false
   ) {
     self.provider = provider
     self.gemini = gemini
@@ -97,6 +101,7 @@ struct MurmurConfig: Codable, Equatable, Sendable {
     self.audio = audio
     self.launchAtLogin = launchAtLogin
     self.checkUpdates = checkUpdates
+    self.prewarm = prewarm
   }
 
   init(from decoder: Decoder) throws {
@@ -109,6 +114,7 @@ struct MurmurConfig: Codable, Equatable, Sendable {
     audio = try container.decodeIfPresent(AudioSettings.self, forKey: .audio) ?? AudioSettings()
     launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
     checkUpdates = try container.decodeIfPresent(Bool.self, forKey: .checkUpdates) ?? true
+    prewarm = try container.decodeIfPresent(Bool.self, forKey: .prewarm) ?? false
   }
 
   func settings(for target: TranscriberProvider) -> ProviderSettings {
@@ -214,6 +220,40 @@ enum EndpointResolver {
   }
 }
 
+struct SessionConfigSnapshot: Equatable, Sendable {
+  let provider: TranscriberProvider
+  let model: String
+  let endpoint: URL
+  let apiKey: String
+  let credentialGeneration: UInt64
+  let prewarmEnabled: Bool
+
+  var prewarmKey: PrewarmKey {
+    PrewarmKey(
+      provider: provider,
+      model: model,
+      endpointString: endpoint.absoluteString,
+      credentialGeneration: credentialGeneration
+    )
+  }
+
+  var isDedicatedTranscribeModel: Bool {
+    switch provider {
+    case .gemini:
+      model.localizedCaseInsensitiveContains("transcribe")
+    case .openai:
+      true
+    }
+  }
+}
+
+struct PrewarmKey: Equatable, Hashable, Sendable {
+  let provider: TranscriberProvider
+  let model: String
+  let endpointString: String
+  let credentialGeneration: UInt64
+}
+
 @MainActor
 final class ConfigStore {
   static var defaultConfigURL: URL {
@@ -254,8 +294,12 @@ final class ConfigStore {
   let environment: [String: String]
   private(set) var config: MurmurConfig
   private(set) var lastError: String?
+  /// Increments ONLY when resolved provider connection settings (provider, model, endpoint, or API key)
+  /// change — edits to unrelated keys like `sound_effects` or `check_updates` keep this stable.
+  private(set) var credentialGeneration: UInt64 = 1
 
   var onReload: (() -> Void)?
+  var onConnectionConfigChanged: (() -> Void)?
 
   private var directoryFD: Int32 = -1
   private var directorySource: DispatchSourceFileSystemObject?
@@ -290,6 +334,19 @@ final class ConfigStore {
   var inputDeviceQuery: String? { config.resolvedInputDeviceQuery }
   var launchAtLogin: Bool { config.launchAtLogin }
   var checkUpdatesEnabled: Bool { config.checkUpdates }
+  var prewarmEnabled: Bool { config.prewarm }
+
+  func sessionSnapshot(for target: TranscriberProvider? = nil) -> SessionConfigSnapshot {
+    let resolvedProvider = target ?? config.provider
+    return SessionConfigSnapshot(
+      provider: resolvedProvider,
+      model: config.resolvedModel(for: resolvedProvider),
+      endpoint: config.resolvedEndpoint(for: resolvedProvider),
+      apiKey: config.resolvedAPIKey(for: resolvedProvider, environment: environment),
+      credentialGeneration: credentialGeneration,
+      prewarmEnabled: config.prewarm
+    )
+  }
 
   func model(for target: TranscriberProvider) -> String {
     config.resolvedModel(for: target)
@@ -317,11 +374,11 @@ final class ConfigStore {
       let data = try encoder.encode(MurmurConfig.defaultTemplate)
       try data.write(to: fileURL, options: .atomic)
       try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-      MurmurLog.info("Created default config template at \(fileURL.path)")
+      MurmurLog.info("config_template_created")
       return true
     } catch {
       lastError = "无法创建配置文件：\(error.localizedDescription)"
-      MurmurLog.error(lastError ?? "Failed to create config template")
+      MurmurLog.error("config_template_create_failed")
       return false
     }
   }
@@ -337,15 +394,46 @@ final class ConfigStore {
     return reload(notify: notify)
   }
 
+  private struct ConnectionFingerprint: Equatable {
+    let provider: TranscriberProvider
+    let geminiModel: String
+    let geminiEndpoint: String
+    let geminiKey: String
+    let openaiModel: String
+    let openaiEndpoint: String
+    let openaiKey: String
+
+    init(config: MurmurConfig, environment: [String: String]) {
+      provider = config.provider
+      geminiModel = config.resolvedModel(for: .gemini)
+      geminiEndpoint = config.resolvedEndpoint(for: .gemini).absoluteString
+      geminiKey = config.resolvedAPIKey(for: .gemini, environment: environment)
+      openaiModel = config.resolvedModel(for: .openai)
+      openaiEndpoint = config.resolvedEndpoint(for: .openai).absoluteString
+      openaiKey = config.resolvedAPIKey(for: .openai, environment: environment)
+    }
+  }
+
   @discardableResult
   func reload(notify: Bool = true) -> Bool {
     lastFingerprint = FileFingerprint.capture(at: fileURL)
     let fm = FileManager.default
+    let previousConnectionKey = ConnectionFingerprint(config: config, environment: environment)
+    let previousPrewarmEnabled = config.prewarm
+
     guard fm.fileExists(atPath: fileURL.path) else {
       let hadError = lastError != nil
       let changed = (config != .defaultTemplate) || hadError
       lastError = nil
       config = .defaultTemplate
+      let nextConnectionKey = ConnectionFingerprint(config: config, environment: environment)
+      let connectionChanged = previousConnectionKey != nextConnectionKey
+      if connectionChanged {
+        credentialGeneration &+= 1
+      }
+      if (connectionChanged || previousPrewarmEnabled != config.prewarm) && notify {
+        onConnectionConfigChanged?()
+      }
       if changed && notify { onReload?() }
       return true
     }
@@ -356,9 +444,17 @@ final class ConfigStore {
       let changed = (decoded != config) || (lastError != nil)
       config = decoded
       lastError = nil
+      let nextConnectionKey = ConnectionFingerprint(config: config, environment: environment)
+      let connectionChanged = previousConnectionKey != nextConnectionKey
+      let prewarmPolicyChanged = previousPrewarmEnabled != config.prewarm
+      if connectionChanged {
+        credentialGeneration &+= 1
+      }
       if changed {
-        MurmurLog.info(
-          "Hot-reloaded config: provider=\(config.provider.rawValue) model=\(activeModel)")
+        MurmurLog.info("config_reloaded provider=\(config.provider.rawValue)")
+        if (connectionChanged || prewarmPolicyChanged) && notify {
+          onConnectionConfigChanged?()
+        }
         if notify { onReload?() }
       }
       return true
@@ -366,7 +462,7 @@ final class ConfigStore {
       let summary = Self.readableDecodeError(error)
       let changed = lastError != summary
       lastError = summary
-      MurmurLog.error("Config parse error (\(fileURL.path)): \(summary)")
+      MurmurLog.error("config_parse_error")
       if changed && notify { onReload?() }
       return false
     }
@@ -403,11 +499,12 @@ final class ConfigStore {
 
     attachFileWatcher()
 
-    let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-      Task { @MainActor [weak self] in
-        self?.reloadIfChanged(notify: true)
+    let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        _ = self?.reloadIfChanged(notify: true)
       }
     }
+    timer.tolerance = 0.5
     pollTimer = timer
     RunLoop.main.add(timer, forMode: .common)
   }

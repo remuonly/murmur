@@ -1,4 +1,4 @@
-import AppKit
+import AVFoundation
 import Foundation
 
 enum SoundCue: CaseIterable, Sendable {
@@ -10,34 +10,43 @@ enum SoundCue: CaseIterable, Sendable {
   case error
 }
 
+/// All playback and lazy synthesis runs off `@MainActor` on a dedicated serial utility queue so
+/// audio cue playback never blocks `finish()` or hotkey handling and zero WAVs are synthesized
+/// when `sound_effects` is disabled.
+private final class SoundPlaybackWorker: @unchecked Sendable {
+  private let queue = DispatchQueue(label: "com.murmur.sound.worker", qos: .utility)
+  private var players: [SoundCue: AVAudioPlayer] = [:]
+
+  func play(_ cue: SoundCue) {
+    queue.async { [self] in
+      if let existing = players[cue] {
+        existing.currentTime = 0
+        existing.play()
+        return
+      }
+      let data = SoundEffects.synthesize(cue)
+      guard let player = try? AVAudioPlayer(data: data) else { return }
+      player.prepareToPlay()
+      players[cue] = player
+      player.play()
+    }
+  }
+}
+
 @MainActor
-final class SoundEffects: NSObject, NSSoundDelegate {
+final class SoundEffects {
   static let shared = SoundEffects()
 
-  private var cache: [SoundCue: Data] = [:]
-  private var activeSounds: [NSSound] = []
+  private let worker = SoundPlaybackWorker()
 
-  private override init() {
-    super.init()
-    for cue in SoundCue.allCases {
-      cache[cue] = Self.synthesize(cue)
-    }
-  }
+  private init() {}
 
   func play(_ cue: SoundCue, enabled: Bool) {
-    guard enabled, let data = cache[cue], let sound = NSSound(data: data) else { return }
-    sound.delegate = self
-    if sound.play() { activeSounds.append(sound) }
+    guard enabled else { return }
+    worker.play(cue)
   }
 
-  nonisolated func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
-    let identifier = ObjectIdentifier(sound)
-    Task { @MainActor in
-      self.activeSounds.removeAll { ObjectIdentifier($0) == identifier }
-    }
-  }
-
-  static func synthesize(_ cue: SoundCue) -> Data {
+  nonisolated static func synthesize(_ cue: SoundCue) -> Data {
     let sr = 44_100.0
     let samples: [Float]
     switch cue {
@@ -71,7 +80,7 @@ final class SoundEffects: NSObject, NSSoundDelegate {
     return wavData(samples: samples, sampleRate: UInt32(sr))
   }
 
-  private static func tactileTap(
+  private nonisolated static func tactileTap(
     duration: Double, sampleRate: Double, freq: Double, overtone: Double, gain: Double
   ) -> [Float] {
     let count = Int(duration * sampleRate)
@@ -90,7 +99,7 @@ final class SoundEffects: NSObject, NSSoundDelegate {
     return out
   }
 
-  private static func wavData(samples: [Float], sampleRate: UInt32) -> Data {
+  private nonisolated static func wavData(samples: [Float], sampleRate: UInt32) -> Data {
     let byteCount = UInt32(samples.count * 2)
     var data = Data(capacity: 44 + Int(byteCount))
 

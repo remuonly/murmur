@@ -19,6 +19,9 @@ final class MurmurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   let updater = AppUpdater()
   private var statusItem: NSStatusItem?
   private let statusMenu = NSMenu()
+  private var symbolImageCache: [String: NSImage] = [:]
+  private var lastAppliedSymbol: String?
+  private var lastAppliedToolTip: String?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     setupStatusItem()
@@ -42,6 +45,7 @@ final class MurmurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func applicationWillTerminate(_ notification: Notification) {
     updater.stopBackgroundChecks()
     engine.shutdown()
+    MurmurLog.flush()
   }
 
   private func setupStatusItem() {
@@ -55,13 +59,26 @@ final class MurmurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   private func updateStatusIcon() {
     guard let button = statusItem?.button else { return }
-    let image = NSImage(systemSymbolName: engine.menuBarSymbol, accessibilityDescription: "Murmur")
-    image?.isTemplate = true
-    button.image = image
+    let symbol = engine.menuBarSymbol
+    if symbol != lastAppliedSymbol {
+      lastAppliedSymbol = symbol
+      if let cached = symbolImageCache[symbol] {
+        button.image = cached
+      } else if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Murmur") {
+        image.isTemplate = true
+        symbolImageCache[symbol] = image
+        button.image = image
+      }
+    }
+    let nextToolTip: String
     if let release = updater.availableRelease {
-      button.toolTip = "Murmur — \(engine.statusSummary)（发现新版本 v\(release.version)）"
+      nextToolTip = "Murmur — \(engine.statusSummary)（发现新版本 v\(release.version)）"
     } else {
-      button.toolTip = "Murmur — \(engine.statusSummary)"
+      nextToolTip = "Murmur — \(engine.statusSummary)"
+    }
+    if nextToolTip != lastAppliedToolTip {
+      lastAppliedToolTip = nextToolTip
+      button.toolTip = nextToolTip
     }
   }
 
