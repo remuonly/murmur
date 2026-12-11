@@ -108,6 +108,11 @@ plutil -replace CFBundleVersion -string "$build_num" "$candidate/Contents/Info.p
 plutil -replace MurmurGitCommit -string "$git_commit" "$candidate/Contents/Info.plist"
 
 if [[ "$sign_identity" == "-" ]]; then
+  if [[ "$mode" == --release ]]; then
+    echo "❌ --release 发布构建必须使用持久代码签名证书（不可回退 Ad-hoc）。" >&2
+    echo "   请先运行 ./script/setup_signing.sh 或设置 MURMUR_SIGN_IDENTITY。" >&2
+    exit 1
+  fi
   echo "⚠️  未检测到持久代码签名证书，本次回退为临时 Ad-hoc 签名（更新后 macOS 会重置辅助功能/麦克风权限）。" >&2
   echo "   请运行一次 ./script/setup_signing.sh 生成持久本地签名证书。" >&2
   codesign --force --sign - "$candidate"

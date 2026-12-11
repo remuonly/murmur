@@ -226,7 +226,7 @@ final class TranscriberIngress: Sendable {
 
   enum WriterPop: Sendable {
     case audio(epoch: UInt64, cycle: Int, seq: UInt64, data: Data)
-    case seal(epoch: UInt64, cycle: Int, lastSeq: UInt64, sealID: UInt64)
+    case seal(epoch: UInt64, cycle: Int, lastSeq: UInt64, sealID: UInt64, hadAudioInCycle: Bool)
     case park
     case closed
   }
@@ -243,6 +243,10 @@ final class TranscriberIngress: Sendable {
     var queuedBytes = 0
     let maxBytes: Int
     var hasEverAdmittedAudio = false
+    /// Cycles in which at least one audio frame was admitted to this ingress (used so OpenAI
+    /// Realtime never sends `input_audio_buffer.commit` on an empty buffer, which triggers a server
+    /// protocol error, while still preserving causal EOS publication & pre-send failover semantics).
+    var cyclesWithAudio = Set<Int>()
     var audioSendAttempted = false
     /// Command cycle of the most recent `.seal` popped for wire transmission (`nil` if no EOS was
     /// attempted yet). Scoped by cycle so an empty cycle-0 EOS NEVER blocks pre-send failover for a
@@ -350,6 +354,7 @@ final class TranscriberIngress: Sendable {
       let seq = s.nextSeq
       s.lastAdmittedSeq = seq
       s.hasEverAdmittedAudio = true
+      s.cyclesWithAudio.insert(s.cycle)
       s.queuedBytes += data.count
       s.deque.append(.audio(cycle: s.cycle, seq: seq, data: data))
       let shouldWake = s.ready && s.writerContinuation != nil
@@ -440,10 +445,12 @@ final class TranscriberIngress: Sendable {
       }
       var totalBytes = 0
       var admittedAudio = false
+      var importedCyclesWithAudio = Set<Int>()
       for cmd in transfer.commands {
-        if case .audio(_, _, let data) = cmd {
+        if case .audio(let cycle, _, let data) = cmd {
           totalBytes += data.count
           admittedAudio = true
+          importedCyclesWithAudio.insert(cycle)
         }
       }
       guard totalBytes <= s.maxBytes else { return (false, nil) }
@@ -452,6 +459,7 @@ final class TranscriberIngress: Sendable {
       }
       s.queuedBytes = totalBytes
       s.hasEverAdmittedAudio = admittedAudio
+      s.cyclesWithAudio = importedCyclesWithAudio
       s.cycle = transfer.currentCycle
       s.ending = transfer.isEnding
       s.nextSeq = transfer.nextSeq
@@ -494,9 +502,15 @@ final class TranscriberIngress: Sendable {
         if cycle == s.cycle {
           s.eosState = .inFlight(cycle: cycle)
         }
+        let hadAudioInCycle = s.cyclesWithAudio.contains(cycle)
         let metric: (LatencyMetrics, UInt64, UInt64)? =
           s.metrics.flatMap { s.traceID > 0 ? ($0, s.traceID, lastSeq) : nil }
-        return (.seal(epoch: s.epoch, cycle: cycle, lastSeq: lastSeq, sealID: sealID), metric)
+        return (
+          .seal(
+            epoch: s.epoch, cycle: cycle, lastSeq: lastSeq, sealID: sealID,
+            hadAudioInCycle: hadAudioInCycle),
+          metric
+        )
       }
     }
     if let (m, tid, lastSeq) = eosMetric {

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Network
 import Testing
+import os
 
 @testable import Murmur
 
@@ -78,7 +79,7 @@ struct StreamingTests {
   func geminiVerbatimStream() async throws {
     let peer = try LoopbackWebSocketPeer { obj in
       if let setup = obj["setup"] as? JSONObject {
-        #expect(setup["model"] as? String == "models/gemini-3.5-transcribe-live")
+        #expect(setup["model"] as? String == "models/gemini-transcribe-live-1")
         #expect(
           (setup["inputAudioTranscription"] as? JSONObject)?["mode"] as? String == "VERBATIM")
         // Dedicated transcribe-live model must NOT receive unsupported systemInstruction/maxOutputTokens.
@@ -423,6 +424,50 @@ struct StreamingTests {
       try await Task.sleep(for: .milliseconds(25))
     }
     #expect(latest == "第一句，第二句。")
+    client.close()
+    await task.value
+  }
+
+  @Test("OpenAI empty audio cycle skips wire commit so server never rejects empty buffer")
+  func openAIEmptyCycleSkipsWireCommit() async throws {
+    let receivedCommit = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let peer = try LoopbackWebSocketPeer { obj in
+      guard let type = obj["type"] as? String else { return [] }
+      if type == "session.update" { return [["type": "session.updated"]] }
+      if type == "input_audio_buffer.commit" {
+        receivedCommit.withLock { $0 = true }
+        return [
+          [
+            "type": "error",
+            "error": [
+              "code": "input_audio_buffer_commit_empty",
+              "message": "Error committing input audio buffer: buffer too small",
+            ],
+          ]
+        ]
+      }
+      return []
+    }
+    let url = try await peer.start()
+    defer { peer.stop() }
+
+    let client = OpenAITranscriber { _ in URLSession.shared.webSocketTask(with: url) }
+    defer { client.close() }
+    var endSentCount = 0
+    var errorCount = 0
+    client.onEndSent = { endSentCount += 1 }
+    client.onEvent = { event in
+      if case .error = event { errorCount += 1 }
+    }
+    client.finish(sealID: 42)
+    let task = Task { await client.run(key: "sk-test") }
+    for _ in 0..<80 where endSentCount == 0 {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(endSentCount == 1)
+    #expect(!receivedCommit.withLock { $0 })
+    #expect(errorCount == 0)
+    #expect(client.hasWireSentEOS(forSealID: 42))
     client.close()
     await task.value
   }

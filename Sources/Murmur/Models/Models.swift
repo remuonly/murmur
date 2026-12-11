@@ -13,7 +13,7 @@ enum TranscriberProvider: String, Codable, CaseIterable, Sendable {
 
   var defaultModel: String {
     switch self {
-    case .gemini: "gemini-3.5-transcribe-live"
+    case .gemini: "gemini-transcribe-live-1"
     case .openai: "gpt-live-transcribe"
     }
   }

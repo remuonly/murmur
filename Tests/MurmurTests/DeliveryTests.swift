@@ -179,6 +179,75 @@ struct DeliveryTests {
     }
   }
 
+  @Test("Manual copy preserves pending transcript when system pasteboard write fails, allowing retry")
+  func manualCopyFailurePreservesTranscriptForRetry() {
+    Self.withIsolatedEngine { engine in
+      let board = engine.clipboard.board
+      board.clearContents()
+      board.setString("原有剪贴板", forType: .string)
+
+      engine.transcript = "重要口述文稿"
+      engine.closingCount = board.changeCount
+      engine.deliver()
+      #expect(engine.phase == .awaitingCopy)
+      #expect(engine.pendingCopyText == "重要口述文稿")
+
+      var failNext = true
+      engine.clipboard.writeDirectOverrideForTesting = { text in
+        if failNext { return false }
+        board.clearContents()
+        return board.setString(text, forType: .string)
+      }
+
+      // First attempt fails -> must stay in awaitingCopy and keep transcript intact!
+      engine.confirmPendingCopy()
+      #expect(engine.phase == .awaitingCopy)
+      #expect(engine.pendingCopyText == "重要口述文稿")
+      #expect(engine.transcript == "重要口述文稿")
+      #expect(board.string(forType: .string) == "原有剪贴板")
+
+      // Retry succeeds -> writes to pasteboard and completes cleanly.
+      failNext = false
+      engine.confirmPendingCopy()
+      #expect(engine.phase == .feedback(.clipboard))
+      #expect(engine.pendingCopyText.isEmpty)
+      #expect(board.string(forType: .string) == "重要口述文稿")
+    }
+  }
+
+  @Test("ClipboardVault refuses concealed/transient password-manager items and oversized payloads")
+  func clipboardSkipsSensitiveAndOversizedPayloads() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+
+    // 1. Password-manager concealed marker: prepareSnapshot MUST return nil without mutating board
+    let concealedItem = NSPasteboardItem()
+    concealedItem.setString("super-secret-password", forType: .string)
+    concealedItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+    board.clearContents()
+    #expect(board.writeObjects([concealedItem]))
+    let secretCount = board.changeCount
+
+    let vault = ClipboardVault(board: board)
+    #expect(vault.prepareSnapshot(ifUnchangedSince: secretCount) == nil)
+    #expect(board.changeCount == secretCount)
+    #expect(board.string(forType: .string) == "super-secret-password")
+
+    // 2. Transient marker: also skipped cleanly
+    let transientItem = NSPasteboardItem()
+    transientItem.setString("ephemeral-token", forType: .string)
+    transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    board.clearContents()
+    #expect(board.writeObjects([transientItem]))
+    #expect(vault.prepareSnapshot(ifUnchangedSince: board.changeCount) == nil)
+
+    // 3. Oversized payload beyond snapshot byte budget returns nil cleanly
+    let smallBudgetVault = ClipboardVault(board: board, maxSnapshotBytes: 64)
+    board.clearContents()
+    board.setString(String(repeating: "A", count: 128), forType: .string)
+    #expect(smallBudgetVault.prepareSnapshot(ifUnchangedSince: board.changeCount) == nil)
+  }
+
   @Test("Dismissing awaitingCopy discards transcript without touching clipboard or saving anything")
   func dismissAwaitingCopyLeavesZeroTrace() {
     Self.withIsolatedEngine { engine in

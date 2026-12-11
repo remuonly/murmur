@@ -68,6 +68,9 @@ private final class OpenAIIngressSink: AudioIngressSink, @unchecked Sendable {
 @MainActor
 final class OpenAITranscriber: LiveTranscriber {
   nonisolated static let defaultEndpoint = "wss://api.openai.com/v1/realtime?intent=transcription"
+  nonisolated static let maxInboundMessageBytes = 1 * 1024 * 1024
+  nonisolated static let maxTranscriptCharacters = 200_000
+  nonisolated static let maxTrackedItems = 2_000
 
   let provider: TranscriberProvider = .openai
   let sampleRate: Double = TranscriberProvider.openai.sampleRate
@@ -77,9 +80,18 @@ final class OpenAITranscriber: LiveTranscriber {
   private let transport: WebSocketTransport
   private let ingress: TranscriberIngress
   private let socketBox = OSAllocatedUnfairLock<URLSessionWebSocketTask?>(initialState: nil)
+  private let writerTaskBox = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
   private let errorReported = OSAllocatedUnfairLock<Bool>(initialState: false)
   private var started = false
-  private var writerTask: Task<Void, Never>?
+
+  /// Thread-safe FIFO commit cycle state shared between the background writer (recording commits
+  /// synchronously before `task.send` with zero MainActor hop!) and the MainActor ACK handler.
+  private struct CommitBookState: Sendable {
+    var sentCommitCycles: [Int] = []
+    var unacknowledgedCommitCycles = Set<Int>()
+    var totalCommitsSent = 0
+  }
+  private let commitBook = OSAllocatedUnfairLock<CommitBookState>(initialState: CommitBookState())
 
   /// Tracks transcription items so delta chunks and final `completed` transcripts never duplicate
   /// and honor `previous_item_id` ordering when present while preserving arrival-order fallback.
@@ -93,12 +105,6 @@ final class OpenAITranscriber: LiveTranscriber {
   /// (both bound and explicitly-unbound), ensuring replays NEVER pop `sentCommitCycles` while
   /// keeping late first-time ACKs after `completed` eligible to bind cleanly (Gate 5).
   private var seenCommittedAckItemIDs = Set<String>()
-  /// FIFO queue of commit cycles sent on the wire awaiting `input_audio_buffer.committed`.
-  private var sentCommitCycles: [Int] = []
-  /// Commit cycles sent on the wire that have not yet received `input_audio_buffer.committed`.
-  private var unacknowledgedCommitCycles = Set<Int>()
-  /// Total `input_audio_buffer.commit` frames sent on this connection.
-  private var totalCommitsSent = 0
   /// Committed item IDs (and any referenced `previous_item_id` ancestors) awaiting `.completed`.
   private var pendingCommittedItemIDs = Set<String>()
   /// Item IDs that have emitted streaming `delta` text but have not yet received `.completed`
@@ -118,7 +124,12 @@ final class OpenAITranscriber: LiveTranscriber {
   var closed: Bool { ingress.closed }
   /// Optional test-only hook invoked on the writer task AFTER `markSealWireSent` and BEFORE
   /// hopping to `@MainActor` to publish `onEndSent()` (nil in production).
-  var onBeforeMainSealPublishForTesting: (@Sendable () async -> Void)?
+  private let beforeMainSealPublishBox = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(
+    initialState: nil)
+  var onBeforeMainSealPublishForTesting: (@Sendable () async -> Void)? {
+    get { beforeMainSealPublishBox.withLock { $0 } }
+    set { beforeMainSealPublishBox.withLock { $0 = newValue } }
+  }
 
   func hasWireSentEOS(forSealID sealID: UInt64) -> Bool {
     ingress.hasWireSentEOS(forSealID: sealID)
@@ -133,9 +144,10 @@ final class OpenAITranscriber: LiveTranscriber {
   /// delta) returns `false` so the proven 220 ms short settle window applies instead of 1.5 s (Gate 5).
   var hasPendingCommittedItems: Bool {
     if !pendingCommittedItemIDs.isEmpty || !pendingDeltaItemIDs.isEmpty { return true }
-    if totalCommitsSent > 1
-      && (!unacknowledgedCommitCycles.isEmpty || completedItemIDs.count < totalCommitsSent)
-    {
+    let (totalCommits, hasUnacked) = commitBook.withLock {
+      ($0.totalCommitsSent, !$0.unacknowledgedCommitCycles.isEmpty)
+    }
+    if totalCommits > 1 && (hasUnacked || completedItemIDs.count < totalCommits) {
       return true
     }
     return false
@@ -195,11 +207,15 @@ final class OpenAITranscriber: LiveTranscriber {
     let transport = self.transport
     let ingress = self.ingress
     let socketBox = self.socketBox
+    let writerTaskBox = self.writerTaskBox
+    let beforeMainPublishBox = self.beforeMainSealPublishBox
+    let commitBook = self.commitBook
 
     let worker = Task.detached(priority: .userInitiated) { [weak self] in
       var request = URLRequest(url: endpoint)
       request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
       let task = transport(request)
+      task.maximumMessageSize = Self.maxInboundMessageBytes
 
       let installed = socketBox.withLock { slot -> Bool in
         guard !ingress.closed else { return false }
@@ -213,35 +229,33 @@ final class OpenAITranscriber: LiveTranscriber {
       ingress.recordNetworkStartIfAttached()
       task.resume()
 
-      let beforeMainPublish = await MainActor.run { self?.onBeforeMainSealPublishForTesting }
       let writer = Task.detached(priority: .userInitiated) { [weak self] in
-        await Self.runWriterLoop(task: task, ingress: ingress) { failure in
+        await Self.runWriterLoop(
+          task: task,
+          ingress: ingress,
+          commitBook: commitBook
+        ) { failure in
           await MainActor.run {
             self?.reportFailureOnce(failure)
           }
-        } onCommitDispatched: { cycle in
-          await MainActor.run {
-            guard let self, !self.closed else { return }
-            self.totalCommitsSent += 1
-            self.sentCommitCycles.append(cycle)
-            self.unacknowledgedCommitCycles.insert(cycle)
-          }
         } onSealWireSent: { cycle, epoch, sealID in
-          if let beforeMainPublish {
-            await beforeMainPublish()
+          if let hook = beforeMainPublishBox.withLock({ $0 }) {
+            await hook()
           }
           await MainActor.run {
             self?.handleSealSentOnMain(cycle: cycle, epoch: epoch, sealID: sealID)
           }
         }
       }
-      await MainActor.run { [weak self] in
-        guard let self else { return }
-        if self.closed {
-          writer.cancel()
-        } else {
-          self.writerTask = writer
-        }
+      let writerInstalled = writerTaskBox.withLock { slot -> Bool in
+        guard !ingress.closed else { return false }
+        slot = writer
+        return true
+      }
+      if !writerInstalled {
+        writer.cancel()
+        await writer.value
+        return
       }
 
       let decoder = JSONDecoder()
@@ -258,6 +272,12 @@ final class OpenAITranscriber: LiveTranscriber {
           @unknown default: continue
           }
           guard !ingress.closed else { break }
+          guard data.count <= Self.maxInboundMessageBytes else {
+            await MainActor.run { [weak self] in
+              self?.reportFailureOnce(.protocolError(statusCode: nil))
+            }
+            break receiveLoop
+          }
 
           guard let env = try? decoder.decode(OpenAIServerEnvelope.self, from: data),
             let eventType = env.type
@@ -311,23 +331,43 @@ final class OpenAITranscriber: LiveTranscriber {
           case "conversation.item.input_audio_transcription.delta":
             let itemID = env.item_id ?? "__default__"
             let delta = env.delta
-            await MainActor.run { [weak self] in
-              guard let self, !self.closed else { return }
+            let exceededCap = await MainActor.run { [weak self] () -> Bool in
+              guard let self, !self.closed else { return false }
+              if self.itemOrder.count >= Self.maxTrackedItems && !self.itemOrderSet.contains(itemID)
+              {
+                self.reportFailureOnce(.protocolError(statusCode: nil))
+                return true
+              }
               if !self.completedItemIDs.contains(itemID) {
                 self.pendingDeltaItemIDs.insert(itemID)
               }
               if let delta, !delta.isEmpty {
                 self.ensureItemInOrder(itemID)
                 self.itemTexts[itemID, default: ""] += delta
-                self.onEvent(.transcript(self.joinedTranscript()))
+                let combined = self.joinedTranscript()
+                if combined.count > Self.maxTranscriptCharacters {
+                  let truncated = String(combined.prefix(Self.maxTranscriptCharacters))
+                  self.onEvent(.transcript(truncated))
+                  self.reportFailureOnce(.protocolError(statusCode: nil))
+                  return true
+                }
+                self.onEvent(.transcript(combined))
               }
+              return false
             }
+            if exceededCap { break receiveLoop }
 
           case "conversation.item.input_audio_transcription.completed":
             let itemID = env.item_id ?? "__default__"
             let transcript = env.transcript
-            let correlationCheck = await MainActor.run { [weak self] () -> (Bool, Int)? in
-              guard let self, !self.closed else { return nil }
+            let (correlationCheck, exceededCap) = await MainActor.run {
+              [weak self] () -> ((Bool, Int)?, Bool) in
+              guard let self, !self.closed else { return (nil, false) }
+              if self.itemOrder.count >= Self.maxTrackedItems && !self.itemOrderSet.contains(itemID)
+              {
+                self.reportFailureOnce(.protocolError(statusCode: nil))
+                return (nil, true)
+              }
               self.completedItemIDs.insert(itemID)
               self.pendingCommittedItemIDs.remove(itemID)
               self.pendingDeltaItemIDs.remove(itemID)
@@ -336,6 +376,12 @@ final class OpenAITranscriber: LiveTranscriber {
                 self.ensureItemInOrder(itemID)
                 self.itemTexts[itemID] = transcript
                 let combined = self.joinedTranscript()
+                if combined.count > Self.maxTranscriptCharacters {
+                  let truncated = String(combined.prefix(Self.maxTranscriptCharacters))
+                  self.onEvent(.transcript(truncated))
+                  self.reportFailureOnce(.protocolError(statusCode: nil))
+                  return (nil, true)
+                }
                 // Publish both non-empty final text AND explicit empty retractions that clear
                 // earlier provisional deltas (while preserving `transcript == nil` omission!).
                 if !combined.isEmpty || combined != previousCombined {
@@ -343,8 +389,9 @@ final class OpenAITranscriber: LiveTranscriber {
                 }
               }
               let currentCycle = self.ingress.currentCycle
-              return (self.isCurrentCycleFullyCorrelated(currentCycle), currentCycle)
+              return ((self.isCurrentCycleFullyCorrelated(currentCycle), currentCycle), false)
             }
+            if exceededCap { break receiveLoop }
 
             if let (correlated, checkedCycle) = correlationCheck {
               let decision = ingress.handleServerCompletion(
@@ -399,6 +446,7 @@ final class OpenAITranscriber: LiveTranscriber {
 
       writer.cancel()
       await writer.value
+      writerTaskBox.withLock { $0 = nil }
     }
 
     await worker.value
@@ -407,8 +455,8 @@ final class OpenAITranscriber: LiveTranscriber {
   private nonisolated static func runWriterLoop(
     task: URLSessionWebSocketTask,
     ingress: TranscriberIngress,
+    commitBook: OSAllocatedUnfairLock<CommitBookState>,
     onFailure: @Sendable (TranscriberFailure) async -> Void,
-    onCommitDispatched: @Sendable (Int) async -> Void,
     onSealWireSent: @Sendable (Int, UInt64, UInt64) async -> Void
   ) async {
     while !ingress.closed && !Task.isCancelled {
@@ -429,8 +477,21 @@ final class OpenAITranscriber: LiveTranscriber {
           }
           return
         }
-      case .seal(let epoch, let cycle, _, let sealID):
-        await onCommitDispatched(cycle)
+      case .seal(let epoch, let cycle, _, let sealID, let hadAudioInCycle):
+        if !hadAudioInCycle {
+          // OpenAI Realtime returns a protocol error when `input_audio_buffer.commit` is sent on an
+          // empty audio buffer (e.g., rapid Fn release before hardware tap delivered any PCM).
+          // Complete the empty cycle locally while keeping identical causal seal/EOS publication!
+          if ingress.markSealWireSent(cycle: cycle, epoch: epoch, sealID: sealID) {
+            await onSealWireSent(cycle, epoch, sealID)
+          }
+          continue
+        }
+        commitBook.withLock { book in
+          book.totalCommitsSent += 1
+          book.sentCommitCycles.append(cycle)
+          book.unacknowledgedCommitCycles.insert(cycle)
+        }
         do {
           try await task.send(.string(AudioFrameEncoder.openAICommit))
           if ingress.markSealWireSent(cycle: cycle, epoch: epoch, sealID: sealID) {
@@ -470,9 +531,13 @@ final class OpenAITranscriber: LiveTranscriber {
 
     // Bind strictly to an awaiting locally-dispatched commit cycle in FIFO order. An unsolicited
     // ACK with no awaiting local commit stays explicitly unbound and MUST NOT claim `currentCycle`!
-    if !sentCommitCycles.isEmpty {
-      let targetCycle = sentCommitCycles.removeFirst()
-      unacknowledgedCommitCycles.remove(targetCycle)
+    let targetCycle: Int? = commitBook.withLock { book in
+      guard !book.sentCommitCycles.isEmpty else { return nil }
+      let cycle = book.sentCommitCycles.removeFirst()
+      book.unacknowledgedCommitCycles.remove(cycle)
+      return cycle
+    }
+    if let targetCycle {
       committedItemIDByCycle[targetCycle] = itemID
     }
 
@@ -535,7 +600,8 @@ final class OpenAITranscriber: LiveTranscriber {
   /// known committed item, ancestor, AND in-flight streaming delta item has completed (Gate 5).
   private func isCurrentCycleFullyCorrelated(_ cycle: Int) -> Bool {
     guard let committedID = committedItemIDByCycle[cycle] else { return false }
-    return unacknowledgedCommitCycles.isEmpty
+    let hasUnacked = commitBook.withLock { !$0.unacknowledgedCommitCycles.isEmpty }
+    return !hasUnacked
       && pendingCommittedItemIDs.isEmpty
       && pendingDeltaItemIDs.isEmpty
       && completedItemIDs.contains(committedID)
@@ -618,7 +684,11 @@ final class OpenAITranscriber: LiveTranscriber {
       return current
     }
     task?.cancel(with: .goingAway, reason: nil)
-    writerTask?.cancel()
-    writerTask = nil
+    let writer = writerTaskBox.withLock { slot -> Task<Void, Never>? in
+      let current = slot
+      slot = nil
+      return current
+    }
+    writer?.cancel()
   }
 }

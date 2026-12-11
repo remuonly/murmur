@@ -26,7 +26,7 @@ struct ProviderConfigTests {
     #expect(perms?.intValue == 0o600)
 
     #expect(store.activeProvider == .gemini)
-    #expect(store.activeModel == "gemini-3.5-transcribe-live")
+    #expect(store.activeModel == "gemini-transcribe-live-1")
     #expect(store.activeAPIKey == "env-gem-123")
     #expect(store.model(for: .openai) == "gpt-live-transcribe")
     #expect(store.soundEnabled == true)
@@ -214,7 +214,23 @@ struct ProviderConfigTests {
     #expect(AppUpdater.signingContinuityMatches(currentRequirement: certA, stagedRequirement: certA))
     #expect(!AppUpdater.signingContinuityMatches(currentRequirement: certA, stagedRequirement: certB))
     #expect(!AppUpdater.signingContinuityMatches(currentRequirement: certA, stagedRequirement: nil))
+    #expect(!AppUpdater.signingContinuityMatches(currentRequirement: nil, stagedRequirement: certA))
     #expect(AppUpdater.signingContinuityMatches(currentRequirement: adHoc, stagedRequirement: certA))
+    #expect(!AppUpdater.signingContinuityMatches(currentRequirement: adHoc, stagedRequirement: adHoc))
+
+    // Trusted HTTPS download origin checks
+    #expect(
+      AppUpdater.isTrustedDownloadURL(
+        URL(string: "https://github.com/remuonly/murmur/releases/download/v0.1.14/Murmur-v0.1.14.zip")!
+      ))
+    #expect(
+      AppUpdater.isTrustedDownloadURL(
+        URL(string: "https://objects.githubusercontent.com/github-production-release-asset/123")!))
+    #expect(
+      !AppUpdater.isTrustedDownloadURL(
+        URL(string: "http://github.com/remuonly/murmur/releases/download/v0.1.14/Murmur.zip")!))
+    #expect(
+      !AppUpdater.isTrustedDownloadURL(URL(string: "https://evil.example.com/Murmur.zip")!))
 
     // Rate-limit-free web latest tag parsing (JSON body + redirect URL + empty releases page)
     #expect(
@@ -308,6 +324,57 @@ struct ProviderConfigTests {
         .absoluteString
         == "ws://127.0.0.1:8080/v1/realtime?intent=transcription"
     )
+    #expect(
+      EndpointResolver.resolve(customBaseURL: "http://localhost:8080", for: .gemini)
+        .absoluteString
+        == "ws://localhost:8080/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    )
+
+    // Remote plaintext http/ws, malformed URLs, and userinfo MUST fail validation (no silent fallback)
+    if case .success = EndpointResolver.resolveValidated(
+      customBaseURL: "http://proxy.example.com", for: .gemini)
+    {
+      Issue.record("Remote http:// base_url must be rejected")
+    }
+    if case .success = EndpointResolver.resolveValidated(
+      customBaseURL: "ws://proxy.example.com/v1/realtime", for: .openai)
+    {
+      Issue.record("Remote ws:// base_url must be rejected")
+    }
+    if case .success = EndpointResolver.resolveValidated(
+      customBaseURL: "https://user:pass@proxy.example.com", for: .gemini)
+    {
+      Issue.record("base_url with embedded credentials must be rejected")
+    }
+    if case .success = EndpointResolver.resolveValidated(
+      customBaseURL: "not-a-valid-url", for: .openai)
+    {
+      Issue.record("Malformed base_url must be rejected")
+    }
+  }
+
+  @Test("ConfigStore rejects remote plaintext base_url and surfaces config error without fallback")
+  func configStoreRejectsPlaintextRemoteBaseURL() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("murmur-cfg-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fileURL = dir.appendingPathComponent("config.json")
+
+    let invalidEndpointJSON = """
+      {
+        "provider": "gemini",
+        "gemini": {
+          "api_key": "proxy-secret",
+          "base_url": "http://insecure.proxy.example"
+        }
+      }
+      """
+    try invalidEndpointJSON.write(to: fileURL, atomically: true, encoding: .utf8)
+
+    let store = ConfigStore(fileURL: fileURL, environment: [:], createTemplateIfMissing: false)
+    #expect(store.lastError != nil)
+    #expect(store.activeAPIKey != "proxy-secret")
   }
 
   @Test(
@@ -375,7 +442,14 @@ struct ProviderConfigTests {
       try await Task.sleep(for: .milliseconds(50))
     }
 
-    let text = try #require(board.string(forType: .string))
+    let text: String
+    if engine.phase == .awaitingCopy {
+      #expect(!engine.pendingCopyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      engine.confirmPendingCopy()
+      text = try #require(board.string(forType: .string))
+    } else {
+      text = try #require(board.string(forType: .string))
+    }
     #expect(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     client.close()
     await task.value

@@ -151,6 +151,19 @@ struct MurmurConfig: Codable, Equatable, Sendable {
     return EndpointResolver.resolve(customBaseURL: custom, for: target)
   }
 
+  func validateCustomEndpoints() -> String? {
+    for target in [TranscriberProvider.gemini, TranscriberProvider.openai] {
+      let custom = settings(for: target).baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !custom.isEmpty else { continue }
+      if case .failure(let error) = EndpointResolver.resolveValidated(
+        customBaseURL: custom, for: target)
+      {
+        return error.errorDescription ?? "\(target.displayName) base_url 无效"
+      }
+    }
+    return nil
+  }
+
   var resolvedInputDeviceQuery: String? {
     let trimmed = audio.inputDevice.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty || trimmed.caseInsensitiveCompare("default") == .orderedSame {
@@ -161,19 +174,53 @@ struct MurmurConfig: Codable, Equatable, Sendable {
 }
 
 enum EndpointResolver {
-  static func resolve(customBaseURL: String, for provider: TranscriberProvider) -> URL {
+  /// Validates and normalizes `customBaseURL`:
+  /// - Empty string resolves to the official provider endpoint.
+  /// - Non-empty remote URLs require `https://` or `wss://`, a valid host, and no userinfo/fragment.
+  /// - Plaintext `http://` / `ws://` is permitted ONLY for explicit local loopback hosts
+  ///   (`localhost`, `127.0.0.1`, `::1`, `[::1]`) for local development/testing.
+  /// - Invalid non-empty URLs return `.failure` rather than silently sending custom credentials to
+  ///   the official provider endpoint.
+  static func resolveValidated(customBaseURL: String, for provider: TranscriberProvider)
+    -> Result<URL, MurmurError>
+  {
     let defaultURL = defaultEndpoint(for: provider)
     let raw = customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !raw.isEmpty, var components = URLComponents(string: raw) else {
-      return defaultURL
+    if raw.isEmpty {
+      return .success(defaultURL)
     }
 
-    // Automatically upgrade http(s) base URLs to WebSocket schemes.
-    switch components.scheme?.lowercased() {
-    case "https": components.scheme = "wss"
-    case "http": components.scheme = "ws"
-    case "ws", "wss": break
-    default: return defaultURL
+    guard var components = URLComponents(string: raw),
+      let scheme = components.scheme?.lowercased(),
+      let host = components.host?.lowercased(),
+      !host.isEmpty
+    else {
+      return .failure(MurmurError("\(provider.displayName) 的 base_url 格式无效"))
+    }
+
+    guard components.user == nil, components.password == nil else {
+      return .failure(MurmurError("\(provider.displayName) 的 base_url 不能包含用户名或密码"))
+    }
+    components.fragment = nil
+
+    let isLoopback = isLoopbackHost(host)
+    switch scheme {
+    case "https":
+      components.scheme = "wss"
+    case "wss":
+      components.scheme = "wss"
+    case "http":
+      guard isLoopback else {
+        return .failure(MurmurError("\(provider.displayName) 的远程 base_url 必须使用 https:// 或 wss://"))
+      }
+      components.scheme = "ws"
+    case "ws":
+      guard isLoopback else {
+        return .failure(MurmurError("\(provider.displayName) 的远程 base_url 必须使用 https:// 或 wss://"))
+      }
+      components.scheme = "ws"
+    default:
+      return .failure(MurmurError("\(provider.displayName) 的 base_url 协议不受支持"))
     }
 
     switch provider {
@@ -187,7 +234,10 @@ enum EndpointResolver {
         components.path =
           trimmed + "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
       }
-      return components.url ?? defaultURL
+      guard let url = components.url else {
+        return .failure(MurmurError("\(provider.displayName) 的 base_url 格式无效"))
+      }
+      return .success(url)
 
     case .openai:
       let path = components.path
@@ -206,7 +256,28 @@ enum EndpointResolver {
         queryItems.append(URLQueryItem(name: "intent", value: "transcription"))
         components.queryItems = queryItems
       }
-      return components.url ?? defaultURL
+      guard let url = components.url else {
+        return .failure(MurmurError("\(provider.displayName) 的 base_url 格式无效"))
+      }
+      return .success(url)
+    }
+  }
+
+  static func resolve(customBaseURL: String, for provider: TranscriberProvider) -> URL {
+    switch resolveValidated(customBaseURL: customBaseURL, for: provider) {
+    case .success(let url):
+      return url
+    case .failure:
+      return defaultEndpoint(for: provider)
+    }
+  }
+
+  private static func isLoopbackHost(_ host: String) -> Bool {
+    switch host {
+    case "localhost", "127.0.0.1", "::1", "[::1]":
+      return true
+    default:
+      return false
     }
   }
 
@@ -441,6 +512,13 @@ final class ConfigStore {
     do {
       let data = try Data(contentsOf: fileURL)
       let decoded = try JSONDecoder().decode(MurmurConfig.self, from: data)
+      if let endpointErr = decoded.validateCustomEndpoints() {
+        let changed = lastError != endpointErr
+        lastError = endpointErr
+        MurmurLog.error("config_endpoint_invalid")
+        if changed && notify { onReload?() }
+        return false
+      }
       let changed = (decoded != config) || (lastError != nil)
       config = decoded
       lastError = nil

@@ -3,142 +3,138 @@ import Testing
 
 @testable import Murmur
 
-@Suite("Plan B Harmonic Veil & Plan B-4 Tethered Silk HUD")
+@Suite("Plan 4B Frameless Whisper · Dot-Grammar Native HUD")
 @MainActor
 struct CapsuleVisualTests {
-  @Test("Harmonic Veil and Tethered Silk Split keep 42pt height, never steal focus, and stay zero-text")
-  func stageMonitorGeometryAndFocusIsolation() {
+  @Test("Uniform 64×28 pt footprint across every phase, never steals focus, and stays zero-text")
+  func uniformGeometryAndFocusIsolation() {
     let panel = CapsulePanel()
     #expect(!panel.canBecomeKey)
     #expect(!panel.canBecomeMain)
+    #expect(!panel.hasShadow)
 
-    let ptt = CapsuleVisualState(phase: .listening, handsFree: false, clipboardRoute: false)
-    let handsFree = CapsuleVisualState(phase: .listening, handsFree: true, clipboardRoute: false)
-    let clipRoute = CapsuleVisualState(phase: .listening, handsFree: false, clipboardRoute: true)
-    let finalizing = CapsuleVisualState(phase: .finalizing, handsFree: false, clipboardRoute: false)
-    let finalizingClip = CapsuleVisualState(phase: .finalizing, handsFree: false, clipboardRoute: true)
-    let awaitingCopy = CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true)
-    let feedbackCursor = CapsuleVisualState(
-      phase: .feedback(.cursor), handsFree: false, clipboardRoute: false)
-    let feedbackClipboard = CapsuleVisualState(
-      phase: .feedback(.clipboard), handsFree: false, clipboardRoute: true)
-    let empty = CapsuleVisualState(phase: .empty)
-    let setup = CapsuleVisualState(phase: .notice(.missingKey(.gemini)))
-    let error = CapsuleVisualState(phase: .notice(.error("连接超时")))
+    let states: [CapsuleVisualState] = [
+      CapsuleVisualState(phase: .idle),
+      CapsuleVisualState(phase: .listening, handsFree: false, clipboardRoute: false),
+      CapsuleVisualState(phase: .listening, handsFree: true, clipboardRoute: false),
+      CapsuleVisualState(phase: .listening, handsFree: false, clipboardRoute: true),
+      CapsuleVisualState(phase: .finalizing, handsFree: false, clipboardRoute: false),
+      CapsuleVisualState(phase: .delivering, handsFree: false, clipboardRoute: false),
+      CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
+      CapsuleVisualState(phase: .feedback(.cursor), handsFree: false, clipboardRoute: false),
+      CapsuleVisualState(phase: .feedback(.clipboard), handsFree: false, clipboardRoute: true),
+      CapsuleVisualState(phase: .empty),
+      CapsuleVisualState(phase: .notice(.missingKey(.gemini))),
+      CapsuleVisualState(phase: .notice(.error("连接超时"))),
+    ]
 
-    // Zero trailing clipboard square during active listening/finalizing: identical sleek width.
-    #expect(ptt.pillSize == CGSize(width: 126, height: 42))
-    #expect(handsFree.pillSize == CGSize(width: 126, height: 42))
-    #expect(clipRoute.pillSize == CGSize(width: 126, height: 42))
-    #expect(finalizing.pillSize == CGSize(width: 114, height: 42))
-    #expect(finalizingClip.pillSize == CGSize(width: 114, height: 42))
-    #expect(awaitingCopy.pillSize == CGSize(width: 148, height: 42))
-    #expect(feedbackCursor.pillSize == CGSize(width: 92, height: 42))
-    #expect(feedbackClipboard.pillSize == CGSize(width: 148, height: 42))
-    #expect(empty.pillSize == CGSize(width: 88, height: 42))
-    #expect(setup.pillSize == CGSize(width: 96, height: 42))
-    #expect(error.pillSize == CGSize(width: 96, height: 42))
+    let expectedSize = CGSize(width: 64, height: 28)
+    for state in states {
+      #expect(state.pillSize == expectedSize)
+    }
+
+    // Applying every state to CapsulePanel never triggers window frame resize jitter.
+    let initialFrameSize = panel.frame.size
+    for state in states {
+      panel.apply(state)
+      #expect(panel.frame.size == initialFrameSize)
+    }
   }
 
-  @Test("Plan B Harmonic Veil & Plan B-4 Tethered Silk snapshots render cleanly across all phases")
-  func stageMonitorAndAlchemySplitSnapshotsRender() throws {
+  @Test("Idle and notice states settle at 0 FPS without running a display timer")
+  func staticStatesUseZeroFPS() {
     let view = OpticalCapsuleView()
-    let states: [(String, CapsuleVisualState, TimeInterval, SplitHoverZone)] = [
+    for phase: DictationPhase in [
+      .idle,
+      .notice(.missingKey(.gemini)),
+      .notice(.error("连接超时")),
+    ] {
+      view.state = CapsuleVisualState(phase: phase)
+      view.startAnimatingIfNeeded()
+      #expect(view.currentAnimationInterval == nil)
+    }
+  }
+
+  @Test("Plan 4B Dot-Grammar Native snapshots render cleanly with zero outer halo across all 8 phases")
+  func dotGrammarNativeSnapshotsRender() throws {
+    let view = OpticalCapsuleView()
+    let states: [(String, CapsuleVisualState, TimeInterval, SplitHoverZone, Bool)] = [
       (
-        "stage-01-ptt",
-        CapsuleVisualState(phase: .listening, handsFree: false, clipboardRoute: false, level: 0.78),
+        "4b-01-ptt",
+        CapsuleVisualState(phase: .listening, handsFree: false, clipboardRoute: false, level: 0.72),
         0.50,
-        .none
+        .none,
+        false
       ),
       (
-        "stage-02-handsfree",
-        CapsuleVisualState(phase: .listening, handsFree: true, clipboardRoute: false, level: 0.68),
+        "4b-02-handsfree",
+        CapsuleVisualState(phase: .listening, handsFree: true, clipboardRoute: false, level: 0.65),
         0.50,
-        .none
+        .none,
+        false
       ),
       (
-        "stage-03-clipboard",
-        CapsuleVisualState(phase: .listening, handsFree: true, clipboardRoute: true, level: 0.58),
-        0.50,
-        .none
-      ),
-      (
-        "stage-04-finalizing",
+        "4b-03-finalizing",
         CapsuleVisualState(phase: .finalizing, handsFree: false, clipboardRoute: false),
         0.40,
-        .none
+        .none,
+        false
       ),
       (
-        "stage-05-done-cursor",
+        "4b-04-awaiting-copy",
+        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
+        0.30,
+        .none,
+        false
+      ),
+      (
+        "4b-05-awaiting-hover-copy",
+        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
+        0.30,
+        .copy,
+        false
+      ),
+      (
+        "4b-06-awaiting-hover-dismiss",
+        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
+        0.30,
+        .dismiss,
+        false
+      ),
+      (
+        "4b-07-feedback-check",
         CapsuleVisualState(phase: .feedback(.cursor), handsFree: false, clipboardRoute: false),
         0.26,
-        .none
+        .none,
+        false
       ),
       (
-        "stage-06-empty-settle",
+        "4b-08-empty-dash",
         CapsuleVisualState(phase: .empty),
-        0.18,
-        .none
+        0.22,
+        .none,
+        false
       ),
       (
-        "stage-07-setup-needed",
+        "4b-09-setup-rings",
         CapsuleVisualState(phase: .notice(.missingKey(.gemini))),
         0.22,
-        .none
+        .none,
+        false
       ),
       (
-        "stage-08-runtime-error",
+        "4b-10-error-slash",
         CapsuleVisualState(phase: .notice(.error("连接超时"))),
         0.22,
-        .none
+        .none,
+        false
       ),
       (
-        "stage-09-alchemy-bridge-mid",
-        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
-        0.28,
-        .none
-      ),
-      (
-        "stage-09b-alchemy-bridge-pinch",
-        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
-        0.33,
-        .none
-      ),
-      (
-        "stage-09c-alchemy-just-snapped",
-        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
-        0.36,
-        .none
-      ),
-      (
-        "stage-10-alchemy-settled",
-        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
-        0.85,
-        .none
-      ),
-      (
-        "stage-11-alchemy-hover-copy",
-        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
-        0.85,
-        .copy
-      ),
-      (
-        "stage-12-alchemy-hover-dismiss",
-        CapsuleVisualState(phase: .awaitingCopy, handsFree: false, clipboardRoute: true),
-        0.85,
-        .dismiss
-      ),
-      (
-        "stage-13-alchemy-reverse-merge",
-        CapsuleVisualState(phase: .feedback(.clipboard), handsFree: false, clipboardRoute: true),
-        0.17,
-        .none
-      ),
-      (
-        "stage-14-alchemy-copied-check",
-        CapsuleVisualState(phase: .feedback(.clipboard), handsFree: false, clipboardRoute: true),
-        0.62,
-        .none
+        "4b-11-error-hover",
+        CapsuleVisualState(phase: .notice(.error("连接超时"))),
+        0.22,
+        .none,
+        true
       ),
     ]
 
@@ -148,20 +144,145 @@ struct CapsuleVisualTests {
         atPath: exportDir, withIntermediateDirectories: true)
     }
 
-    for (name, state, elapsed, hover) in states {
+    for (name, state, elapsed, hover, hoverNotice) in states {
       let rep = try #require(
-        view.renderSnapshot(state: state, time: 1.25, phaseElapsed: elapsed, hoverZone: hover),
+        view.renderSnapshot(
+          state: state,
+          time: 1.25,
+          phaseElapsed: elapsed,
+          hoverZone: hover,
+          hoverNotice: hoverNotice
+        ),
         "Failed to render \(name)"
       )
-      #expect(rep.pixelsWide > 100)
-      #expect(rep.pixelsHigh > 100)
+      #expect(rep.pixelsWide == 160)
+      #expect(rep.pixelsHigh == 88)
+
+      // Corner pixels must be completely transparent (zero outer glow / zero backdrop oval).
+      let cornerAlpha = rep.colorAt(x: 4, y: 4)?.alphaComponent ?? 1
+      let nearEdgeAlpha = rep.colorAt(x: 20, y: 8)?.alphaComponent ?? 1
+      #expect(cornerAlpha == 0)
+      #expect(nearEdgeAlpha == 0)
+
       let png = try #require(rep.representation(using: .png, properties: [:]))
-      #expect(png.count > 500)
+      #expect(png.count > 200)
 
       if let exportDir, !exportDir.isEmpty {
         let path = (exportDir as NSString).appendingPathComponent("\(name).png")
         try png.write(to: URL(fileURLWithPath: path))
       }
     }
+  }
+
+  @Test("AwaitingCopy hit zones enforce 4pt neutral deadzone and strict down/up zone agreement")
+  func awaitingCopyPointerZoneAgreement() {
+    let view = OpticalCapsuleView(frame: NSRect(x: 0, y: 0, width: 80, height: 44))
+    view.state = CapsuleVisualState(phase: .awaitingCopy, clipboardRoute: true)
+    view.layoutSubtreeIfNeeded()
+
+    var copyCount = 0
+    var dismissCount = 0
+    view.onConfirmPendingCopy = { copyCount += 1 }
+    view.onDismissPendingCopy = { dismissCount += 1 }
+
+    let zones = view.awaitingCopyHitRectsForTesting()
+    #expect(zones.copy.minX - zones.dismiss.maxX >= 4.0)
+
+    let copyPt = NSPoint(x: zones.copy.midX, y: zones.copy.midY)
+    let dismissPt = NSPoint(x: zones.dismiss.midX, y: zones.dismiss.midY)
+    let deadzonePt = NSPoint(x: (zones.dismiss.maxX + zones.copy.minX) * 0.5, y: zones.copy.midY)
+
+    // 1. Cross-boundary slide (press on copy near boundary, release in deadzone or dismiss) -> NO-OP
+    let copyNearEdge = NSPoint(x: zones.copy.minX + 1.0, y: zones.copy.midY)
+    let dismissNearEdge = NSPoint(x: zones.dismiss.maxX - 1.0, y: zones.dismiss.midY)
+    view.handlePointerDown(windowPoint: copyNearEdge)
+    view.handlePointerUp(windowPoint: deadzonePt)
+    #expect(copyCount == 0 && dismissCount == 0)
+
+    view.handlePointerDown(windowPoint: dismissNearEdge)
+    view.handlePointerUp(windowPoint: copyNearEdge)
+    #expect(copyCount == 0 && dismissCount == 0)
+
+    // 2. Press outside / deadzone and release inside -> NO-OP
+    view.handlePointerDown(windowPoint: deadzonePt)
+    view.handlePointerUp(windowPoint: copyNearEdge)
+    #expect(copyCount == 0 && dismissCount == 0)
+
+    // 3. Phase changes between down and up -> NO-OP
+    view.handlePointerDown(windowPoint: copyPt)
+    view.state = CapsuleVisualState(phase: .listening)
+    view.state = CapsuleVisualState(phase: .awaitingCopy, clipboardRoute: true)
+    view.handlePointerUp(windowPoint: copyPt)
+    #expect(copyCount == 0 && dismissCount == 0)
+
+    // 4. Same-zone down + up -> fires exact intended action
+    view.handlePointerDown(windowPoint: copyPt)
+    view.handlePointerUp(windowPoint: copyPt)
+    #expect(copyCount == 1 && dismissCount == 0)
+
+    view.handlePointerDown(windowPoint: dismissPt)
+    view.handlePointerUp(windowPoint: dismissPt)
+    #expect(copyCount == 1 && dismissCount == 1)
+  }
+
+  @Test("Listening parks timer at 0 FPS in silence, wakes on voice energy, and respects Reduce Motion & dt smoothing")
+  func silenceParkingReduceMotionAndDtSmoothing() throws {
+    let view = OpticalCapsuleView(frame: NSRect(x: 0, y: 0, width: 80, height: 44))
+    view.reduceMotionOverrideForTesting = false
+
+    // Pure silence (level == 0) during .listening settles immediately at 0 FPS
+    view.state = CapsuleVisualState(phase: .listening, level: 0)
+    #expect(view.currentAnimationInterval == nil)
+
+    // Voice energy wakes the 60fps display timer
+    view.updateLevel(0.6)
+    let activeInterval = try #require(view.currentAnimationInterval)
+    #expect(abs(activeInterval - (1.0 / 60.0)) < 0.001)
+
+    // Toggling Reduce Motion ON stops timer immediately; toggling OFF restores it cleanly
+    view.reduceMotionOverrideForTesting = true
+    view.handleAccessibilityOptionsChanged()
+    #expect(view.currentAnimationInterval == nil)
+
+    view.reduceMotionOverrideForTesting = false
+    view.handleAccessibilityOptionsChanged()
+    #expect(view.currentAnimationInterval != nil)
+
+    // Hidden panel never runs timer even with active audio level
+    view.setPanelVisible(false)
+    #expect(view.currentAnimationInterval == nil)
+    view.updateLevel(0.8)
+    #expect(view.currentAnimationInterval == nil)
+    view.setPanelVisible(true)
+    #expect(view.currentAnimationInterval != nil)
+    view.stopAnimating()
+
+    // Frame-rate independence: two 60Hz steps == one 30Hz step over identical wall-clock dt
+    let step60a = OpticalCapsuleView.smoothedLevel(current: 0.0, target: 1.0, dt: 1.0 / 60.0)
+    let step60b = OpticalCapsuleView.smoothedLevel(current: step60a, target: 1.0, dt: 1.0 / 60.0)
+    let step30 = OpticalCapsuleView.smoothedLevel(current: 0.0, target: 1.0, dt: 1.0 / 30.0)
+    #expect(abs(step60b - step30) < 1e-9)
+  }
+
+  @Test("Panel cancels pending dismiss immediately when transitioning back to an active phase")
+  func panelCancelsPendingDismissOnActiveTransition() {
+    let suite = "murmur.hud.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let panel = CapsulePanel(defaults: defaults)
+    panel.apply(CapsuleVisualState(phase: .feedback(.cursor)))
+    // Even if hidden, dismiss is ignored; when shown, dismiss schedules and active apply cancels it.
+    panel.dismiss(after: 0.4, duration: 0.15)
+    #expect(!panel.hasPendingDismissForTesting)
+
+    panel.present()
+    panel.dismiss(after: 0.4, duration: 0.15)
+    #expect(panel.hasPendingDismissForTesting)
+
+    // Simulates rapid Fn re-press during the 95ms flash guard before present() fires again
+    panel.apply(CapsuleVisualState(phase: .listening))
+    #expect(!panel.hasPendingDismissForTesting)
+    panel.hideImmediately()
   }
 }

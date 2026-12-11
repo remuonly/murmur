@@ -227,7 +227,7 @@ final class AppUpdater {
         }
       } catch {
         let message = error.localizedDescription
-        MurmurLog.error("Update check failed: \(message)")
+        MurmurLog.error("update_check_failed")
         self.state = userInitiated ? .failed(message) : .idle
         if userInitiated {
           self.presentInfoAlert(title: "检查更新失败", message: message)
@@ -363,27 +363,43 @@ final class AppUpdater {
       do {
         try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
 
-        // 1. Download public release archive
+        // 1. Validate trusted HTTPS GitHub origin & download release archive
+        guard Self.isTrustedDownloadURL(release.downloadURL) else {
+          throw MurmurError("更新包下载地址不受信任，已中止安装")
+        }
         var zipReq = URLRequest(url: release.downloadURL, timeoutInterval: 120)
         zipReq.setValue("Murmur/\(current)", forHTTPHeaderField: "User-Agent")
         let (zipData, zipResp) = try await fetcher(zipReq)
+        if let finalURL = zipResp.url, !Self.isTrustedDownloadURL(finalURL) {
+          throw MurmurError("更新包重定向至不受信任的地址，已中止安装")
+        }
         if let http = zipResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
           throw MurmurError("下载更新包失败（\(Self.describeHTTPError(http, body: zipData))）")
         }
+        guard zipData.count <= Self.maxArchiveBytes else {
+          throw MurmurError("更新包体积异常，已中止安装")
+        }
 
-        // 2. Verify SHA-256 checksum if published alongside the archive
+        // 2. Strictly verify SHA-256 checksum whenever published alongside the archive (fail-closed)
         if let shaURL = release.sha256URL {
+          guard Self.isTrustedDownloadURL(shaURL) else {
+            throw MurmurError("校验和下载地址不受信任，已中止安装")
+          }
           var shaReq = URLRequest(url: shaURL, timeoutInterval: 20)
           shaReq.setValue("Murmur/\(current)", forHTTPHeaderField: "User-Agent")
           let (shaData, shaResp) = try await fetcher(shaReq)
-          if let http = shaResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+          if let finalShaURL = shaResp.url, !Self.isTrustedDownloadURL(finalShaURL) {
+            throw MurmurError("校验和地址重定向不受信任，已中止安装")
+          }
+          guard let http = shaResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
             let text = String(data: shaData, encoding: .utf8),
             let expected = Self.parseSHA256Text(text)
-          {
-            let actual = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
-            guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
-              throw MurmurError("更新包 SHA-256 校验失败，已中止安装")
-            }
+          else {
+            throw MurmurError("更新包 SHA-256 校验文件不可用或格式无效，已中止安装")
+          }
+          let actual = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
+          guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
+            throw MurmurError("更新包 SHA-256 校验失败，已中止安装")
           }
         }
 
@@ -409,12 +425,12 @@ final class AppUpdater {
           cleanupRoot: stagingRoot,
           currentPID: ProcessInfo.processInfo.processIdentifier
         )
-        MurmurLog.info("Launching atomic update swap to v\(release.version)")
+        MurmurLog.info("update_swap_launched version=\(release.version)")
         NSApp.terminate(nil)
       } catch {
         try? FileManager.default.removeItem(at: stagingRoot)
         let message = error.localizedDescription
-        MurmurLog.error("Update install failed: \(message)")
+        MurmurLog.error("update_install_failed")
         self.state = .available(release)
         self.presentInfoAlert(title: "安装更新失败", message: message)
       }
@@ -453,16 +469,19 @@ final class AppUpdater {
     guard let zipAsset,
       let zipName = zipAsset["name"] as? String,
       let downloadStr = zipAsset["browser_download_url"] as? String,
-      let downloadURL = URL(string: downloadStr)
+      let downloadURL = URL(string: downloadStr),
+      isTrustedDownloadURL(downloadURL)
     else {
-      throw MurmurError("v\(remoteVersion) 发布中未找到 Murmur .zip 安装包")
+      throw MurmurError("v\(remoteVersion) 发布中未找到可信的 Murmur .zip 安装包")
     }
 
     let shaAsset = assets.first { item in
       guard let name = item["name"] as? String else { return false }
       return name.caseInsensitiveCompare("\(zipName).sha256") == .orderedSame
     }
-    let shaURL = (shaAsset?["browser_download_url"] as? String).flatMap(URL.init(string:))
+    let shaURL = (shaAsset?["browser_download_url"] as? String)
+      .flatMap(URL.init(string:))
+      .flatMap { isTrustedDownloadURL($0) ? $0 : nil }
     let notesURL =
       (root["html_url"] as? String).flatMap(URL.init(string:))
       ?? URL(string: "https://github.com/\(defaultRepo)/releases")!
@@ -543,15 +562,31 @@ final class AppUpdater {
     return nil
   }
 
+  nonisolated static let maxArchiveBytes = 128 * 1024 * 1024
+
+  nonisolated static func isTrustedDownloadURL(_ url: URL) -> Bool {
+    guard url.scheme?.lowercased() == "https",
+      let host = url.host?.lowercased(),
+      !host.isEmpty
+    else { return false }
+    if host == "github.com" || host == "objects.githubusercontent.com"
+      || host == "release-assets.githubusercontent.com"
+    {
+      return true
+    }
+    return host.hasSuffix(".githubusercontent.com")
+  }
+
   /// Ensures a certificate-signed installation will never be silently replaced by an unsigned or
   /// differently signed app (which would invalidate macOS TCC Accessibility & Microphone permissions).
+  /// Fails closed if either the current or staged designated requirement cannot be read.
   nonisolated static func signingContinuityMatches(
     currentRequirement: String?, stagedRequirement: String?
   ) -> Bool {
     guard let staged = stagedRequirement, !staged.isEmpty else { return false }
-    guard let current = currentRequirement, !current.isEmpty else { return true }
-    // Ad-hoc builds pin to cdhash; allow upgrading from ad-hoc to any properly signed build.
-    if current.contains("cdhash ") { return true }
+    guard let current = currentRequirement, !current.isEmpty else { return false }
+    // Ad-hoc builds pin to cdhash; allow upgrading from ad-hoc only to a non-ad-hoc signed build.
+    if current.contains("cdhash ") { return !staged.contains("cdhash ") }
     return current == staged
   }
 
@@ -570,6 +605,12 @@ final class AppUpdater {
 
     guard let stagedApp = findAppBundle(in: extractDir) else {
       throw MurmurError("更新包内未找到 Murmur.app")
+    }
+
+    let resolvedRoot = extractDir.resolvingSymlinksInPath().standardizedFileURL.path
+    let resolvedApp = stagedApp.resolvingSymlinksInPath().standardizedFileURL.path
+    guard resolvedApp.hasPrefix(resolvedRoot + "/") else {
+      throw MurmurError("更新包解压路径异常，已中止安装")
     }
 
     let infoURL = stagedApp.appendingPathComponent("Contents/Info.plist")
@@ -634,13 +675,30 @@ final class AppUpdater {
     process.standardOutput = outPipe
     process.standardError = errPipe
     try process.run()
-    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+
+    // Drain stdout & stderr concurrently so large stderr output can never deadlock a full pipe.
+    final class DataBox: @unchecked Sendable {
+      var data = Data()
+    }
+    let outBox = DataBox()
+    let errBox = DataBox()
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+      group.leave()
+    }
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+      group.leave()
+    }
+    group.wait()
     process.waitUntilExit()
     return (
       process.terminationStatus,
-      String(data: outData, encoding: .utf8) ?? "",
-      String(data: errData, encoding: .utf8) ?? ""
+      String(data: outBox.data, encoding: .utf8) ?? "",
+      String(data: errBox.data, encoding: .utf8) ?? ""
     )
   }
 

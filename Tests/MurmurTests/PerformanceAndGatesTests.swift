@@ -818,7 +818,7 @@ struct PerformanceAndGatesTests {
         #expect(seq == expectedSeq)
         expectedSeq += 1
         seqIngress.finishAudioSend(byteCount: d.count, epoch: ep)
-      case .seal(let ep, let cyc, let lastSeq, _):
+      case .seal(let ep, let cyc, let lastSeq, _, _):
         sawSeal = true
         sealedLastSeq = lastSeq
         _ = seqIngress.finishSealSend(cycle: cyc, epoch: ep)
@@ -965,7 +965,7 @@ struct PerformanceAndGatesTests {
     let ingress = TranscriberIngress(maxBytes: 4096)
     ingress.markReady()
     _ = ingress.enqueueSeal()
-    guard case .seal(let epoch, let cycle, _, _) = ingress.popNextForWriter() else {
+    guard case .seal(let epoch, let cycle, _, _, _) = ingress.popNextForWriter() else {
       Issue.record("Expected seal pop")
       return
     }
@@ -1115,7 +1115,7 @@ struct PerformanceAndGatesTests {
 
     let warmCfg = MurmurConfig(
       provider: .gemini,
-      gemini: ProviderSettings(apiKey: "gem-k", model: "gemini-3.5-transcribe-live", baseURL: url.absoluteString),
+      gemini: ProviderSettings(apiKey: "gem-k", model: "gemini-transcribe-live-1", baseURL: url.absoluteString),
       audio: AudioSettings(inputDevice: "default", soundEffects: false),
       prewarm: true
     )
@@ -2117,7 +2117,7 @@ struct PerformanceAndGatesTests {
     // Part A: prewarm == false -> warmGeminiRotationIfNeeded creates ZERO connections across ticks
     let offCfg = MurmurConfig(
       provider: .gemini,
-      gemini: ProviderSettings(apiKey: "gem-k", model: "gemini-3.5-transcribe-live", baseURL: url.absoluteString),
+      gemini: ProviderSettings(apiKey: "gem-k", model: "gemini-transcribe-live-1", baseURL: url.absoluteString),
       audio: AudioSettings(inputDevice: "default", soundEffects: false),
       prewarm: false
     )
@@ -2142,7 +2142,7 @@ struct PerformanceAndGatesTests {
     // immediately evicts standby AND prevents dictation completion from dialing old credentials!
     let onCfg = MurmurConfig(
       provider: .gemini,
-      gemini: ProviderSettings(apiKey: "gem-k", model: "gemini-3.5-transcribe-live", baseURL: url.absoluteString),
+      gemini: ProviderSettings(apiKey: "gem-k", model: "gemini-transcribe-live-1", baseURL: url.absoluteString),
       audio: AudioSettings(inputDevice: "default", soundEffects: false),
       prewarm: true
     )
@@ -4869,12 +4869,13 @@ struct PerformanceAndGatesTests {
     }
     #expect(c1.ready)
 
-    // Cycle 0: finish with ZERO audio -> peer 1 receives empty commit, writer marks wire sent and pauses before MainActor publish.
+    // Cycle 0: finish with ZERO audio -> OpenAI skips wire commit (preventing empty-buffer server
+    // error), marks wire seal locally, and pauses before MainActor publish.
     engine.finish()
-    for _ in 0..<100 where conn1Commits.withLock({ $0 }) < 1 || !publishPaused.withLock({ $0 }) {
+    for _ in 0..<100 where !publishPaused.withLock({ $0 }) {
       try await Task.sleep(for: .milliseconds(5))
     }
-    #expect(conn1Commits.withLock { $0 } == 1)
+    #expect(conn1Commits.withLock { $0 } == 0)
     #expect(publishPaused.withLock { $0 })
 
     // Cycle 1: resume on the same client, admit PCM + seal while writer is still paused (`audioSendAttempted == false`).
@@ -4893,7 +4894,7 @@ struct PerformanceAndGatesTests {
     }
     releasePublish()
 
-    #expect(conn1Commits.withLock { $0 } == 1)
+    #expect(conn1Commits.withLock { $0 } == 0)
     #expect(conn2Events.withLock { $0 } == ["audio", "commit"])
     #expect(engine.phase == .awaitingCopy)
     #expect(engine.pendingCopyText == "B")
@@ -5135,7 +5136,9 @@ struct AudioCaptureControlQueueTests {
       engine.finish()
 
       engine.begin(resume: true, pressCredential: .unavailable)
+      let cycle2Sink = client.ingressSink
       AudioCapture.controlQueue.async {
+        _ = cycle2Sink?.enqueueAudioFromProducer(Data([3, 4]))
         _ = barrier2.wait(timeout: .now() + .seconds(4))
       }
       let router2 = AudioStreamRouter(sink: client.ingressSink, sessionID: 2)
@@ -5709,7 +5712,7 @@ struct PerfBenchmarks {
         }
         let snap = SessionConfigSnapshot(
           provider: .gemini,
-          model: "gemini-3.5-transcribe-live",
+          model: "gemini-transcribe-live-1",
           endpoint: url,
           apiKey: "k",
           credentialGeneration: 1,

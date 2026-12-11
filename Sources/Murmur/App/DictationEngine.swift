@@ -2677,8 +2677,10 @@ final class DictationEngine {
     }
   }
 
-  /// Explicit user click on the warm copy pebble: writes to clipboard now, plays reverse
-  /// Gooey merge + platinum ✓, then dismisses the HUD cleanly. Never re-triggers prewarm (Gate 6).
+  /// Explicit user click on the copy glyph: writes to clipboard first and clears transcript /
+  /// shows completion checkmark ONLY if the system pasteboard write succeeds. On failure, keeps
+  /// `.awaitingCopy` intact so the user can retry without losing their dictation. Never re-triggers
+  /// prewarm (Gate 6).
   func confirmPendingCopy() {
     guard phase == .awaitingCopy else { return }
     let text = pendingCopyText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2686,9 +2688,13 @@ final class DictationEngine {
       cancel()
       return
     }
+    guard clipboard.writeDirect(text) else {
+      SoundEffects.shared.play(.error, enabled: soundEnabled)
+      MurmurLog.error("manual_copy_write_failed")
+      return
+    }
     pendingCopyText = ""
     transcript = ""
-    clipboard.writeDirect(text)
     complete(.clipboard, triggerPrewarm: false)
   }
 
@@ -2718,10 +2724,10 @@ final class DictationEngine {
       maybePrewarmAfterDictationSuccess()
     }
 
-    // Cursor paste plays quick A1 ✓ (0.42s); manual copy plays reverse ease-in-out Gooey merge
-    // (0.34s) + A1 ✓ (0.44s) before fading out.
-    let holdDelay: TimeInterval = destination == .cursor ? 0.42 : 0.78
-    let fadeDuration: TimeInterval = destination == .cursor ? 0.14 : 0.16
+    // Plan 4B transitions directly to the crisp restrained checkmark (`✓`) for both cursor paste
+    // and confirmed clipboard copy — keep hold and exit brisk and consistent.
+    let holdDelay: TimeInterval = 0.42
+    let fadeDuration: TimeInterval = 0.15
     panel?.dismiss(after: holdDelay, duration: fadeDuration)
 
     let token = generation
@@ -2806,21 +2812,27 @@ final class DictationEngine {
     SoundEffects.shared.play(signal.isSetupRequired ? .cancel : .error, enabled: soundEnabled)
 
     let token = generation
-    if pressedAt != nil {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) { [weak self] in
-        guard let self, self.generation == token else { return }
-        self.showCapsule()
-      }
-    } else {
-      showCapsule()
-    }
-
     let holdDelay: TimeInterval = 1.15
     let fadeDuration: TimeInterval = 0.18
-    panel?.dismiss(after: holdDelay, duration: fadeDuration)
-    DispatchQueue.main.asyncAfter(deadline: .now() + holdDelay + fadeDuration + 0.05) { [weak self] in
+    let scheduleNoticeExit: @MainActor () -> Void = { [weak self] in
       guard let self, self.generation == token else { return }
-      self.cancel()
+      self.showCapsule()
+      self.panel?.dismiss(after: holdDelay, duration: fadeDuration)
+      DispatchQueue.main.asyncAfter(deadline: .now() + holdDelay + fadeDuration + 0.05) {
+        [weak self] in
+        guard let self, self.generation == token else { return }
+        self.cancel()
+      }
+    }
+
+    if pressedAt != nil {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) {
+        MainActor.assumeIsolated {
+          scheduleNoticeExit()
+        }
+      }
+    } else {
+      scheduleNoticeExit()
     }
   }
 
@@ -2914,7 +2926,7 @@ final class DictationEngine {
   }
 
   private func makeCapsulePanel() -> CapsulePanel {
-    let hud = CapsulePanel()
+    let hud = CapsulePanel(defaults: defaults)
     hud.onClickNotice = { [weak self] in
       guard let self, case .notice(let signal) = self.phase else { return }
       self.cancel()

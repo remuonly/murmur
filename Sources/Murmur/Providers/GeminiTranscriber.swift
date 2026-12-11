@@ -81,6 +81,8 @@ private final class GeminiIngressSink: AudioIngressSink, @unchecked Sendable {
 final class GeminiTranscriber: LiveTranscriber {
   nonisolated static let defaultEndpoint =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+  nonisolated static let maxInboundMessageBytes = 1 * 1024 * 1024
+  nonisolated static let maxTranscriptCharacters = 200_000
 
   let provider: TranscriberProvider = .gemini
   let sampleRate: Double = TranscriberProvider.gemini.sampleRate
@@ -90,10 +92,10 @@ final class GeminiTranscriber: LiveTranscriber {
   private let transport: WebSocketTransport
   private let ingress: TranscriberIngress
   private let socketBox = OSAllocatedUnfairLock<URLSessionWebSocketTask?>(initialState: nil)
+  private let writerTaskBox = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
   private let errorReported = OSAllocatedUnfairLock<Bool>(initialState: false)
   private var accumulated = ""
   private var started = false
-  private var writerTask: Task<Void, Never>?
 
   private(set) var lastFailure: TranscriberFailure?
 
@@ -104,7 +106,12 @@ final class GeminiTranscriber: LiveTranscriber {
   var closed: Bool { ingress.closed }
   /// Optional test-only hook invoked on the writer task AFTER `markSealWireSent` and BEFORE
   /// hopping to `@MainActor` to publish `onEndSent()` (nil in production).
-  var onBeforeMainSealPublishForTesting: (@Sendable () async -> Void)?
+  private let beforeMainSealPublishBox = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(
+    initialState: nil)
+  var onBeforeMainSealPublishForTesting: (@Sendable () async -> Void)? {
+    get { beforeMainSealPublishBox.withLock { $0 } }
+    set { beforeMainSealPublishBox.withLock { $0 = newValue } }
+  }
 
   func hasWireSentEOS(forSealID sealID: UInt64) -> Bool {
     ingress.hasWireSentEOS(forSealID: sealID)
@@ -168,6 +175,8 @@ final class GeminiTranscriber: LiveTranscriber {
     let transport = self.transport
     let ingress = self.ingress
     let socketBox = self.socketBox
+    let writerTaskBox = self.writerTaskBox
+    let beforeMainPublishBox = self.beforeMainSealPublishBox
 
     // Create and start WebSocket + setup + receive/writer loops on background executor so
     // synchronous MainActor work never delays TCP/TLS/setup handshakes.
@@ -175,6 +184,7 @@ final class GeminiTranscriber: LiveTranscriber {
       var request = URLRequest(url: endpoint)
       request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
       let task = transport(request)
+      task.maximumMessageSize = Self.maxInboundMessageBytes
 
       let installed = socketBox.withLock { slot -> Bool in
         guard !ingress.closed else { return false }
@@ -188,28 +198,29 @@ final class GeminiTranscriber: LiveTranscriber {
       ingress.recordNetworkStartIfAttached()
       task.resume()
 
-      let beforeMainPublish = await MainActor.run { self?.onBeforeMainSealPublishForTesting }
       let writer = Task.detached(priority: .userInitiated) { [weak self] in
         await Self.runWriterLoop(task: task, ingress: ingress) { failure in
           await MainActor.run {
             self?.reportFailureOnce(failure)
           }
         } onSealWireSent: { cycle, epoch, sealID in
-          if let beforeMainPublish {
-            await beforeMainPublish()
+          if let hook = beforeMainPublishBox.withLock({ $0 }) {
+            await hook()
           }
           await MainActor.run {
             self?.handleSealSentOnMain(cycle: cycle, epoch: epoch, sealID: sealID)
           }
         }
       }
-      await MainActor.run { [weak self] in
-        guard let self else { return }
-        if self.closed {
-          writer.cancel()
-        } else {
-          self.writerTask = writer
-        }
+      let writerInstalled = writerTaskBox.withLock { slot -> Bool in
+        guard !ingress.closed else { return false }
+        slot = writer
+        return true
+      }
+      if !writerInstalled {
+        writer.cancel()
+        await writer.value
+        return
       }
 
       let decoder = JSONDecoder()
@@ -226,6 +237,12 @@ final class GeminiTranscriber: LiveTranscriber {
           @unknown default: continue
           }
           guard !ingress.closed else { break }
+          guard data.count <= Self.maxInboundMessageBytes else {
+            await MainActor.run { [weak self] in
+              self?.reportFailureOnce(.protocolError(statusCode: nil))
+            }
+            break
+          }
 
           guard let env = try? decoder.decode(GeminiServerEnvelope.self, from: data) else {
             continue
@@ -257,11 +274,24 @@ final class GeminiTranscriber: LiveTranscriber {
             let turnDone = (body.turnComplete == true) || (body.generationComplete == true)
 
             if let finalText, !finalText.isEmpty {
-              await MainActor.run { [weak self] in
-                guard let self, !self.closed else { return }
+              let exceededCap = await MainActor.run { [weak self] () -> Bool in
+                guard let self, !self.closed else { return false }
+                let remaining = Self.maxTranscriptCharacters - self.accumulated.count
+                if remaining <= 0 {
+                  self.reportFailureOnce(.protocolError(statusCode: nil))
+                  return true
+                }
+                if finalText.count > remaining {
+                  self.accumulated += String(finalText.prefix(remaining))
+                  self.onEvent(.transcript(self.accumulated))
+                  self.reportFailureOnce(.protocolError(statusCode: nil))
+                  return true
+                }
                 self.accumulated += finalText
                 self.onEvent(.transcript(self.accumulated))
+                return false
               }
+              if exceededCap { break }
             }
             if turnDone {
               // Gemini boolean turnComplete/generationComplete is uncorrelated (Gate 5).
@@ -293,6 +323,7 @@ final class GeminiTranscriber: LiveTranscriber {
 
       writer.cancel()
       await writer.value
+      writerTaskBox.withLock { $0 = nil }
     }
 
     await worker.value
@@ -322,7 +353,7 @@ final class GeminiTranscriber: LiveTranscriber {
           }
           return
         }
-      case .seal(let epoch, let cycle, _, let sealID):
+      case .seal(let epoch, let cycle, _, let sealID, _):
         do {
           try await task.send(.string(AudioFrameEncoder.geminiAudioStreamEnd))
           if ingress.markSealWireSent(cycle: cycle, epoch: epoch, sealID: sealID) {
@@ -420,7 +451,11 @@ final class GeminiTranscriber: LiveTranscriber {
       return current
     }
     task?.cancel(with: .goingAway, reason: nil)
-    writerTask?.cancel()
-    writerTask = nil
+    let writer = writerTaskBox.withLock { slot -> Task<Void, Never>? in
+      let current = slot
+      slot = nil
+      return current
+    }
+    writer?.cancel()
   }
 }

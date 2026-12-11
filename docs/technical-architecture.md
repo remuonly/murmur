@@ -92,7 +92,7 @@ Sources/Murmur/
 - **音频格式**：`audio/pcm;rate=16000`（16-bit Signed Int Little-Endian Mono，8s Pre-roll 上限 256KB）
 - **Setup 与防上下文累积**：
   - `model = models/<model>`、`generationConfig.responseModalities = ["TEXT"]`、`inputAudioTranscription.mode = "VERBATIM"`；
-  - 若用户改配通用对话型 Gemini Live 模型（非 `transcribe` 专用模型），自动追加 `generationConfig.maxOutputTokens = 1` 与静默 `systemInstruction`，彻底抑制模型对话回复进入会话上下文（专用 `gemini-3.5-transcribe-live` 不发送不支持的 `systemInstruction` 字段以免握手报错）；
+  - 若用户改配通用对话型 Gemini Live 模型（非 `transcribe` 专用模型），自动追加 `generationConfig.maxOutputTokens = 1` 与静默 `systemInstruction`，彻底抑制模型对话回复进入会话上下文（专用 `gemini-transcribe-live-1` 不发送不支持的 `systemInstruction` 字段以免握手报错）；
   - 跨次听写与 `.finalizing` 续录均断开旧 WebSocket 新建零历史连接（已确认文本仅在客户端 `prefix` 拼接），超长免提录音超过 55s 且遇到 ≥1.6s 自然静音或尾部已确认时后台无缝轮转新连接，确保服务端上下文永不累积膨胀。
 - **事件映射**：`setupComplete → .ready`、仅收集 `serverContent.inputTranscription.text` 累积为 `.transcript(full)`（彻底忽略 `interimInputTranscription` 与 `modelTurn`）、`endSent` 后收到 `generationComplete` 或 `turnComplete` 即触发 `.completed`
 - **结束收尾**：发送 `realtimeInput.audioStreamEnd = true`
