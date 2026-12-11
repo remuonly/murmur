@@ -50,16 +50,9 @@ final class SoundEffects {
     let sr = 44_100.0
     let samples: [Float]
     switch cue {
-    case .start:
+    case .start, .lockHandsFree:
       samples = tactileTap(
         duration: 0.052, sampleRate: sr, freq: 523.25, overtone: 1.5, gain: 0.080)
-    case .lockHandsFree:
-      let first = tactileTap(
-        duration: 0.045, sampleRate: sr, freq: 523.25, overtone: 2.0, gain: 0.072)
-      let gap = [Float](repeating: 0, count: Int(sr * 0.020))
-      let second = tactileTap(
-        duration: 0.064, sampleRate: sr, freq: 783.99, overtone: 2.0, gain: 0.072)
-      samples = first + gap + second
     case .stop:
       samples = tactileTap(
         duration: 0.046, sampleRate: sr, freq: 349.23, overtone: 1.5, gain: 0.075)

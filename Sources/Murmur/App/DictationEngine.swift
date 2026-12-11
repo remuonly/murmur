@@ -153,6 +153,8 @@ final class DictationEngine {
   /// Decoupled from `activeDeliveryID` (Gate 2): `generation` tracks transport/capture lifecycle only;
   /// normal `teardown()` increments `generation` WITHOUT cancelling an active paste transaction.
   var generation = 0
+  private var startCuePlayedGeneration = -1
+  var onSoundCueForTesting: ((SoundCue) -> Void)?
   private var nextDictationID: UInt64 = 0
   private var activeDictationID: UInt64 = 0
   private var nextSessionID: UInt64 = 0
@@ -975,7 +977,8 @@ final class DictationEngine {
     case .lockHandsFree(let pid, _):
       guard !hotkeyReducer.isPressCancelled(pid), phase == .listening else { return }
       handsFree = true
-      SoundEffects.shared.play(.lockHandsFree, enabled: soundEnabled)
+      playStartCueIfNeeded(forGeneration: generation)
+      showCapsule()
 
     case .finish(let pid, _, let frozenBaseline, let baselineUnavailable, let fnRelease):
       guard !hotkeyReducer.isPressCancelled(pid) else { return }
@@ -987,7 +990,7 @@ final class DictationEngine {
 
     case .cancel(_, let playSound):
       if playSound {
-        SoundEffects.shared.play(.cancel, enabled: soundEnabled)
+        self.playSound(.cancel)
       }
       cancel()
 
@@ -1414,9 +1417,20 @@ final class DictationEngine {
     let token = generation
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) { [weak self] in
       guard let self, self.generation == token, self.phase == .listening else { return }
-      if !self.handsFree { SoundEffects.shared.play(.start, enabled: self.soundEnabled) }
+      self.playStartCueIfNeeded(forGeneration: token)
       self.showCapsule()
     }
+  }
+
+  private func playSound(_ cue: SoundCue) {
+    onSoundCueForTesting?(cue)
+    SoundEffects.shared.play(cue, enabled: soundEnabled)
+  }
+
+  private func playStartCueIfNeeded(forGeneration token: Int) {
+    guard generation == token, startCuePlayedGeneration != token else { return }
+    startCuePlayedGeneration = token
+    playSound(.start)
   }
 
   /// Routes tap/drain conversion errors by `captureID -> dictationID` so failures detected right
@@ -2015,7 +2029,7 @@ final class DictationEngine {
                 // Play stop cue strictly AFTER hardware I/O has stopped and `.seal` is queued
                 // so the cue can never bleed into tail PCM (Gate 3).
                 if self.generation == token && self.phase == .finalizing {
-                  SoundEffects.shared.play(.stop, enabled: self.soundEnabled)
+                  self.playSound(.stop)
                 }
               }
             }
@@ -2066,7 +2080,7 @@ final class DictationEngine {
 
     panel?.updateAudioLevel(0)
     if activeCapture == nil {
-      SoundEffects.shared.play(.stop, enabled: soundEnabled)
+      playSound(.stop)
     }
   }
 
@@ -2689,7 +2703,7 @@ final class DictationEngine {
       return
     }
     guard clipboard.writeDirect(text) else {
-      SoundEffects.shared.play(.error, enabled: soundEnabled)
+      playSound(.error)
       MurmurLog.error("manual_copy_write_failed")
       return
     }
@@ -2701,7 +2715,7 @@ final class DictationEngine {
   /// Explicit user click on the left pod's hover ×: discards unsaved transcript without touching clipboard.
   func dismissPendingCopy() {
     guard phase == .awaitingCopy else { return }
-    SoundEffects.shared.play(.cancel, enabled: soundEnabled)
+    playSound(.cancel)
     cancel()
   }
 
@@ -2718,7 +2732,7 @@ final class DictationEngine {
     }
 
     if destination != .cursor {
-      SoundEffects.shared.play(.copied, enabled: soundEnabled)
+      playSound(.copied)
     }
     if triggerPrewarm {
       maybePrewarmAfterDictationSuccess()
@@ -2809,7 +2823,7 @@ final class DictationEngine {
       phase = .notice(signal)
     }
     syncReducerPhase(force: true)
-    SoundEffects.shared.play(signal.isSetupRequired ? .cancel : .error, enabled: soundEnabled)
+    playSound(signal.isSetupRequired ? .cancel : .error)
 
     let token = generation
     let holdDelay: TimeInterval = 1.15

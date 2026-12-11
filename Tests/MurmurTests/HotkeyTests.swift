@@ -180,4 +180,67 @@ struct HotkeyTests {
       engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.1))
     }
   }
+
+  @Test("Tap-to-start plays exactly one single-segment start cue across both <95ms and 95-300ms taps")
+  func tapToStartPlaysSingleStartCue() async throws {
+    #expect(SoundEffects.synthesize(.lockHandsFree) == SoundEffects.synthesize(.start))
+
+    let peer = try LoopbackWebSocketPeer { obj in
+      if obj["setup"] != nil { return [["setupComplete": [:]]] }
+      return []
+    }
+    let url = try await peer.start()
+    defer { peer.stop() }
+
+    let cfg = MurmurConfig(
+      provider: .gemini,
+      gemini: ProviderSettings(apiKey: "test-gem-key", model: "", baseURL: url.absoluteString),
+      openai: ProviderSettings(apiKey: "", model: "", baseURL: ""),
+      audio: AudioSettings(inputDevice: "default", soundEffects: false),
+      launchAtLogin: false
+    )
+    let name = UUID().uuidString
+    let defaults = UserDefaults(suiteName: name)!
+    let board = NSPasteboard.withUniqueName()
+    let (store, dir) = DeliveryTests.makeIsolatedConfigStore(config: cfg)
+    defer {
+      store.stopWatching()
+      defaults.removePersistentDomain(forName: name)
+      board.releaseGlobally()
+      try? FileManager.default.removeItem(at: dir)
+    }
+
+    let engine = DictationEngine(
+      configStore: store,
+      defaults: defaults,
+      clipboard: ClipboardVault(board: board)
+    )
+    defer { engine.cancel() }
+    engine.micAuthorizedOverride = { true }
+    engine.audioCaptureEnabled = false
+
+    // Case 1: Fast tap (< 95ms) — release locks hands-free before 95ms timer fires;
+    // must emit `.start` immediately ONCE and never double-play when the 95ms timer fires.
+    var cues: [SoundCue] = []
+    engine.onSoundCueForTesting = { cues.append($0) }
+    engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 1.00))
+    engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 1.06))
+    #expect(engine.phase == .listening)
+    #expect(engine.handsFree == true)
+    #expect(cues == [.start])
+    try await Task.sleep(for: .milliseconds(130))
+    #expect(cues == [.start])
+    engine.cancel()
+
+    // Case 2: Normal tap (95ms..300ms) — 95ms timer plays `.start` while Fn is still down;
+    // releasing at 150ms locks hands-free silently with ZERO duplicate cue.
+    cues.removeAll()
+    engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: true, time: 2.00))
+    try await Task.sleep(for: .milliseconds(130))
+    #expect(cues == [.start])
+    engine.handleKeyEvent(event(.flagsChanged, code: HotkeyMonitor.fnKeyCode, fn: false, time: 2.15))
+    #expect(engine.phase == .listening)
+    #expect(engine.handsFree == true)
+    #expect(cues == [.start])
+  }
 }

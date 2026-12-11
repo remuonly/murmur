@@ -6,7 +6,7 @@ import os
 
 @testable import Murmur
 
-private final class LoopbackWebSocketPeer: @unchecked Sendable {
+final class LoopbackWebSocketPeer: @unchecked Sendable {
   let listener: NWListener
   let queue = DispatchQueue(label: "murmur.tests.websocket")
   var connection: NWConnection?
